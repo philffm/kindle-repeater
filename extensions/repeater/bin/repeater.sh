@@ -285,12 +285,22 @@ do_status() {
 	done < $RUN/sta.txt
 }
 
+# one line per check in /mnt/us/repeater-health.log (survives a freeze + watchdog reboot)
+health() {
+	H=/mnt/us/repeater-health.log
+	[ "$(wc -c < $H 2>/dev/null || echo 0)" -gt 200000 ] && tail -n 400 $H > $H.tmp && mv $H.tmp $H
+	top3=$(ps -o rss,comm 2>/dev/null | sort -n -r | head -3 | awk '{printf "%s:%s ", $2, $1}')
+	echo "$(date '+%m-%d %H:%M:%S') up=$(cut -d. -f1 /proc/uptime) avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo)k free=$(awk '/MemFree/{print $2}' /proc/meminfo)k swapfree=$(awk '/SwapFree/{print $2}' /proc/meminfo)k load=$(cut -d' ' -f1-3 /proc/loadavg) bat=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null) temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null) clients=$(grep -c "0x2.*$(cat $RUN/go_if 2>/dev/null)" /proc/net/arp 2>/dev/null) top=$top3" >> $H
+	sync
+}
+
 do_watchdog() {
 	echo $$ > $RUN/watchdog.pid
 	while [ "$(getstate)" = running ]; do
 		sleep 30
 		[ "$(getstate)" = running ] || break
 		[ -f $EXT/repeater.conf ] && . $EXT/repeater.conf   # pick up changes made while running
+		health
 		reason=
 		bat=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
 		chg=$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)
