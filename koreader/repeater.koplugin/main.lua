@@ -73,7 +73,7 @@ function Backend.run(args)
 end
 
 function Backend.readConf()
-    local c = { SSID = "", PASS = "", FREQ = "auto" }
+    local c = { SSID = "", PASS = "", FREQ = "auto", AUTOSTOP = "0", MINBATT = "15" }
     local f = io.open(CONF, "r")
     if f then
         for line in f:lines() do
@@ -92,6 +92,8 @@ function Backend.writeConf(c)
     f:write(string.format('SSID="%s"\nPASS="%s"\n', c.SSID, c.PASS))
     f:write("# hotspot: auto = crossband (opposite band of upstream), or 2437 = 2.4 GHz ch6, 5180 = 5 GHz ch36\n")
     f:write(string.format("FREQ=%s\n", c.FREQ))
+    f:write("# switch the repeater off after N minutes (0 = never) and below N % battery unless charging (0 = never)\n")
+    f:write(string.format("AUTOSTOP=%s\nMINBATT=%s\n", c.AUTOSTOP or "0", c.MINBATT or "15"))
     f:close()
     return true
 end
@@ -199,7 +201,7 @@ function RepeaterScreen:build()
     add(Button:new{
         text = big_text,
         width = w,
-        padding_v = Screen:scaleBySize(22),
+        padding_v = Screen:scaleBySize(14),
         text_font_size = 24,
         bordersize = Size.border.thick,
         radius = Size.radius.window,
@@ -225,7 +227,7 @@ function RepeaterScreen:build()
         table.insert(bands, Button:new{
             text = b.text,
             width = seg_w,
-            padding_v = Screen:scaleBySize(14),
+            padding_v = Screen:scaleBySize(10),
             text_font_size = 19,
             bordersize = Size.border.thick,
             preselect = (cur == b.id),
@@ -234,6 +236,42 @@ function RepeaterScreen:build()
         })
     end
     add(VerticalGroup:new{ align = "left", self:label(_("HOTSPOT BAND")), VerticalSpan:new{ width = Screen:scaleBySize(6) }, bands })
+
+    -- safety: auto-stop timer and battery guard (tap to cycle through the options)
+    local function cycle(key, options, label)
+        local cur_v = tostring(c[key] or options[1].v)
+        local idx = 1
+        for i, o in ipairs(options) do if o.v == cur_v then idx = i end end
+        return Button:new{
+            text = label(options[idx]),
+            width = math.floor((w - gap) / 2),
+            padding_v = Screen:scaleBySize(12),
+            text_font_size = 17,
+            callback = function()
+                local nxt = options[idx % #options + 1]
+                local conf = Backend.readConf()
+                conf[key] = nxt.v
+                Backend.writeConf(conf)
+                self:refresh(false)
+            end,
+        }
+    end
+    local left = ""
+    if running and s.autostop_left and tonumber(s.autostop_left) then
+        left = string.format(_(" · stops in %d min"), math.max(0, math.ceil(tonumber(s.autostop_left) / 60)))
+    end
+    -- only while off: while running the screen needs the room for the device list
+    if not running then add(VerticalGroup:new{ align = "left", self:label(_("SAFETY")), VerticalSpan:new{ width = Screen:scaleBySize(6) },
+        HorizontalGroup:new{
+            cycle("AUTOSTOP", { { v = "0", t = _("never") }, { v = "60", t = "1 h" }, { v = "120", t = "2 h" }, { v = "240", t = "4 h" }, { v = "480", t = "8 h" } },
+                function(o) return _("Auto-stop: ") .. o.t end),
+            HorizontalSpan:new{ width = gap },
+            cycle("MINBATT", { { v = "0", t = _("off") }, { v = "10", t = "10%" }, { v = "15", t = "15%" }, { v = "20", t = "20%" }, { v = "30", t = "30%" } },
+                function(o) return _("Stop below: ") .. o.t end),
+        } }) end
+    if s.last_stop and s.last_stop ~= "" and not running then
+        add(TextBoxWidget:new{ text = _("Stopped automatically: ") .. s.last_stop, face = self.face_small, width = w })
+    end
 
     -- upstream + hotspot cards
     local half = math.floor((w - gap) / 2)
@@ -250,7 +288,7 @@ function RepeaterScreen:build()
         self:label(_("HOTSPOT")),
         TextBoxWidget:new{ text = running and (s.go_ssid or "") or _("Off"), face = self.face, bold = true, width = cw },
         TextWidget:new{ text = running and bandLabel(s.go_freq) or (_("Will use ") .. (c.FREQ == "auto" and _("crossband") or bandLabel(c.FREQ))), face = self.face_small },
-        TextWidget:new{ text = running and string.format(_("%d device(s)"), #s.clients) or _("No devices"), face = self.face_small },
+        TextWidget:new{ text = running and string.format(_("%d device(s)"), #s.clients) .. left or _("No devices"), face = self.face_small },
         Button:new{ text = _("Name & password"), width = cw, text_font_size = 16, enabled = not busy,
             callback = function() self:editHotspot() end },
     }, not running)
@@ -259,7 +297,7 @@ function RepeaterScreen:build()
     -- QR + credentials
     if running then
         local ssid, pass = s.go_ssid or c.SSID, s.go_pass or c.PASS
-        local qr_size = Screen:scaleBySize(170)
+        local qr_size = Screen:scaleBySize(112)
         local tw = w - qr_size - gap - 2 * (Size.border.thick + Screen:scaleBySize(12))
         add(self:card(w, {
             HorizontalGroup:new{
@@ -286,7 +324,13 @@ function RepeaterScreen:build()
             table.insert(list, VerticalSpan:new{ width = Screen:scaleBySize(8) })
             table.insert(list, TextWidget:new{ text = _("No devices yet"), face = self.face_small })
         end
-        for _, cl in ipairs(s.clients) do
+        local MAXROWS = 3
+        for i, cl in ipairs(s.clients) do
+            if i > MAXROWS then
+                table.insert(list, VerticalSpan:new{ width = Screen:scaleBySize(8) })
+                table.insert(list, TextWidget:new{ text = string.format(_("+ %d more (see status page)"), #s.clients - MAXROWS), face = self.face_small })
+                break
+            end
             local name = (cl.host and cl.host ~= "" and cl.host ~= "*") and cl.host or cl.mac
             table.insert(list, VerticalSpan:new{ width = Screen:scaleBySize(8) })
             table.insert(list, HorizontalGroup:new{
@@ -308,14 +352,9 @@ function RepeaterScreen:build()
         }, true))
     end
 
-    local footer = TextWidget:new{
-        text = string.format(_("Battery %s%%%s"), s.battery or "?", s.charging == "1" and _(" · charging") or ""),
-        face = self.face_small, fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-    }
-
     self.title_bar = TitleBar:new{
         width = self.dimen.w,
-        title = _("Wi-Fi repeater"),
+        title = string.format(_("Wi-Fi repeater · battery %s%%%s"), s.battery or "?", s.charging == "1" and "+" or ""),
         with_bottom_line = true,
         close_callback = function() self:onClose() end,
         show_parent = self,
@@ -330,8 +369,6 @@ function RepeaterScreen:build()
             self.title_bar,
             VerticalSpan:new{ width = gap },
             HorizontalGroup:new{ HorizontalSpan:new{ width = self.pad }, body },
-            VerticalSpan:new{ width = gap },
-            HorizontalGroup:new{ HorizontalSpan:new{ width = self.pad }, footer },
         },
     }
 end

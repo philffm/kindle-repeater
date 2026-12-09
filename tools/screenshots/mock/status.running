@@ -17,3 +17,7 @@ go_freq=2437
 go_pass=example-pass-123
 client=aa:bb:cc:00:11:22|192.168.49.12|Pixel-8|-48|120
 client=aa:bb:cc:33:44:55|192.168.49.15|Smart-TV|-61|900
+client=aa:bb:cc:66:77:88|192.168.49.18|Laptop|-55|60
+autostop=120
+minbatt=15
+autostop_left=6300

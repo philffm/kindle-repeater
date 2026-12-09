@@ -10,3 +10,6 @@ up_signal=-62
 up_bitrate=433
 battery=82
 charging=0
+autostop=0
+minbatt=15
+last_stop=Battery below 15%
