@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kindle Repeater</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f4f2;color:#000;font-family:"Noto Sans",system-ui,-apple-system,sans-serif}
+main{max-width:480px;margin:0 auto;padding:24px 16px 32px;display:flex;flex-direction:column;gap:14px;min-height:100vh}
+.mono{font-family:"Noto Sans Mono",ui-monospace,Menlo,monospace}
+.eyebrow{font-size:12px;font-weight:600;letter-spacing:.08em;color:#444}
+h1{margin:0;font-size:28px;font-weight:800}
+.hero{background:#000;color:#fff;border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:14px}
+.hero .row{display:flex;align-items:center;justify-content:space-between}
+.pill{font-size:14px;border:2px solid #fff;border-radius:999px;padding:3px 10px}
+.link{display:flex;align-items:center;gap:10px;font-size:14px}
+.link>div{flex:1;display:flex;flex-direction:column;gap:2px;min-width:0}
+.link b{overflow-wrap:anywhere}
+.link .r{text-align:right}
+.dim{color:#ccc}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.card{background:#fff;border:2px solid #000;border-radius:12px}
+.tile{padding:12px;display:flex;flex-direction:column;gap:2px}
+.tile span:first-child{font-size:12px;color:#444}
+.tile b{font-size:20px;font-weight:800}
+.tile small{font-size:12px;font-weight:600}
+.list{padding:4px 14px}
+.list .eyebrow{padding:10px 0 6px}
+.dev{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-top:1px solid #bbb;font-size:15px}
+.dev>span:first-child{display:flex;flex-direction:column}
+.dev .mono{font-size:13px;color:#444}
+.empty{padding:10px 0 12px;border-top:1px solid #bbb;font-size:14px;color:#444}
+.band{padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:2px solid #000;border-radius:10px;overflow:hidden}
+.seg button{min-height:44px;border:0;font:inherit;font-size:15px;font-weight:700;background:#fff;color:#000;cursor:pointer}
+.seg button+button{border-left:2px solid #000}
+.seg button[aria-pressed=true]{background:#000;color:#fff}
+.note{font-size:13px;color:#444}
+.grow{flex:1}
+.stop{min-height:56px;border-radius:14px;font:inherit;font-size:18px;font-weight:800;border:3px solid #000;background:#fff;color:#000;cursor:pointer}
+.foot{font-size:12px;color:#444;text-align:center}
+.err{background:#fff;border:2px dashed #000;border-radius:12px;padding:12px 14px;font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<div>
+<div class="eyebrow">192.168.49.1</div>
+<h1>Kindle Repeater</h1>
+</div>
+
+<section class="hero" aria-live="polite">
+<div class="row"><span id="state" style="font-size:18px;font-weight:700">Connecting…</span><span class="pill" id="uptime">—</span></div>
+<div class="link">
+<div><span class="dim">Upstream</span><b id="upSsid">—</b><span id="upBand">—</span></div>
+<svg width="34" height="16" viewBox="0 0 34 16" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8h28"/><path d="M24 2l6 6-6 6"/></svg>
+<div class="r"><span class="dim">Hotspot</span><b id="goSsid">—</b><span id="goBand">—</span></div>
+</div>
+</section>
+
+<div id="error" class="err" hidden></div>
+
+<div class="tiles">
+<div class="card tile"><span>Down</span><b id="down">—</b><small>Mb/s</small></div>
+<div class="card tile"><span>Up</span><b id="up">—</b><small>Mb/s</small></div>
+<div class="card tile"><span>Kindle signal</span><b id="sig">—</b><small>dBm</small></div>
+</div>
+
+<div class="card list">
+<div class="eyebrow">DEVICES ON THE HOTSPOT</div>
+<div id="devices"><div class="empty">Loading…</div></div>
+</div>
+
+<div class="card band">
+<div class="eyebrow">HOTSPOT BAND</div>
+<div class="seg" role="group" aria-label="Hotspot band">
+<button data-f="5180" aria-pressed="false">5 GHz</button>
+<button data-f="2437" aria-pressed="false">2.4 GHz</button>
+<button data-f="auto" aria-pressed="false">Auto</button>
+</div>
+<div class="note">Changing the band restarts the hotspot; devices reconnect in about 10 s. Auto picks the band the Kindle isn’t using upstream.</div>
+</div>
+
+<div class="grow"></div>
+<button class="stop" id="stop">Stop repeater</button>
+<div class="foot">Stopping disconnects this phone. Stock Kindle Wi-Fi returns.</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const band = f => !f ? '—' : (f > 4000 ? '5 GHz' : '2.4 GHz') + ' · ch ' + chan(f);
+const chan = f => f > 4000 ? (f - 5000) / 5 : (f === 2484 ? 14 : (f - 2407) / 5);
+const dur = s => { s = Math.max(0, s|0); const h = s / 3600 | 0, m = (s % 3600) / 60 | 0; return h + ':' + String(m).padStart(2, '0'); };
+const fmt = v => v == null ? '—' : v < 10 ? v.toFixed(1) : Math.round(v);
+let pending = null;
+
+async function poll() {
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store' });
+    render(await r.json());
+  } catch (e) {
+    $('state').textContent = 'Kindle not reachable';
+  }
+}
+
+function render(s) {
+  const labels = { running: 'Sharing connection', starting: 'Starting…', stopping: 'Stopping…', off: 'Stopped', failed: 'Failed' };
+  $('state').textContent = labels[s.state] || s.state;
+  $('uptime').textContent = s.since ? 'up ' + dur(s.now - s.since) : 'off';
+  $('upSsid').textContent = s.up_ssid || '—';
+  $('upBand').textContent = band(s.up_freq);
+  $('goSsid').textContent = s.go_ssid || s.conf_ssid || '—';
+  $('goBand').textContent = band(s.go_freq);
+  $('down').textContent = fmt(s.down_mbps);
+  $('up').textContent = fmt(s.up_mbps);
+  $('sig').textContent = s.up_signal ?? '—';
+  const err = $('error'); err.hidden = !s.error; err.textContent = s.error || '';
+
+  const list = $('devices'); list.replaceChildren();
+  if (!s.clients || !s.clients.length) {
+    const d = document.createElement('div'); d.className = 'empty'; d.textContent = 'No devices connected'; list.append(d);
+  }
+  for (const c of s.clients || []) {
+    const row = document.createElement('div'); row.className = 'dev';
+    const left = document.createElement('span');
+    const name = document.createElement('b'); name.textContent = c.you ? 'This device' : (c.host && c.host !== '*' ? c.host : c.mac);
+    const ip = document.createElement('span'); ip.className = 'mono'; ip.textContent = c.ip || c.mac;
+    left.append(name, ip);
+    const sig = document.createElement('span'); sig.textContent = c.signal != null ? c.signal + ' dBm' : '';
+    row.append(left, sig); list.append(row);
+  }
+
+  for (const b of document.querySelectorAll('.seg button')) {
+    const f = b.dataset.f;
+    const on = pending ? f === pending : (f !== 'auto' && Number(f) === s.go_freq);
+    b.setAttribute('aria-pressed', on);
+  }
+  if (pending && s.state === 'running') pending = null;
+  $('stop').disabled = s.state !== 'running';
+}
+
+for (const b of document.querySelectorAll('.seg button')) {
+  b.addEventListener('click', async () => {
+    pending = b.dataset.f;
+    await fetch('/api/band?f=' + b.dataset.f, { method: 'POST' }).catch(() => {});
+    $('state').textContent = 'Switching band…';
+  });
+}
+$('stop').addEventListener('click', async () => {
+  $('stop').disabled = true;
+  await fetch('/api/stop', { method: 'POST' }).catch(() => {});
+  $('state').textContent = 'Stopping… you will be disconnected';
+});
+
+poll(); setInterval(poll, 3000);
+</script>
+</body>
+</html>
