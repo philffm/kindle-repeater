@@ -1,0 +1,4 @@
+Alpine Linux latest-stable/main/armv7 packages (unmodified binaries):
+wpa_supplicant-2.12.1-r0 (CONFIG_P2P), libnl3-3.12.0-r0, libssl3/libcrypto3-3.5.10-r0,
+musl-1.2.6-r7, dbus-libs-1.16.4-r1, pcsc-lite-libs-2.5.2-r0
+Run via: lib/ld-musl-armhf.so.1 --library-path lib wpa_supplicant ...

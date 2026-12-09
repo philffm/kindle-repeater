@@ -1,0 +1,284 @@
+#!/bin/sh
+# Kindle Wi-Fi repeater backend.
+#   upstream   = wlan0 (managed, still driven by Amazon's wifid)
+#   downstream = p2p0 as Wi-Fi Direct group owner (P2P-GO) + udhcpd + NAT
+#
+#   repeater.sh start [freq|auto]   freq e.g. 2437 (2.4 GHz ch6) / 5180 (5 GHz ch36)
+#   repeater.sh stop
+#   repeater.sh band <freq|auto>    move the hotspot without touching upstream
+#   repeater.sh status              key=value lines (used by KOReader plugin + web)
+#   repeater.sh test [freq] [secs]  start, log every 30 s, stop
+#
+# Env: REPEATER_QUIET=1 -> never draw on the screen with eips (KOReader is showing).
+# Everything is temporary: the wpa_supplicant swap is a bind mount, gone on reboot.
+
+EXT=/mnt/us/extensions/repeater
+KO=/mnt/us/koreader
+RUN=/tmp/repeater
+LOG=/mnt/us/repeater.log
+NET=192.168.49
+UP=wlan0
+P2PIF=p2p0
+CTRL=/var/run/wpa_supplicant
+SSID= PASS= FREQ=auto
+[ -f $EXT/repeater.conf ] && . $EXT/repeater.conf
+mkdir -p $RUN
+
+log() { echo "$(date '+%H:%M:%S') $*" >> $LOG; }
+say() { [ "$REPEATER_QUIET" = 1 ] || eips 0 "$1" "$(printf '%-48s' "$2")" >/dev/null 2>&1; }
+wpa() { $RUN/wpa/lib/ld-musl-armhf.so.1 --library-path $RUN/wpa/lib $RUN/wpa/wpa_cli -p $CTRL "$@"; }
+setstate() { echo "$1" > $RUN/state; [ -n "$2" ] && echo "$2" > $RUN/error || rm -f $RUN/error; log "state=$1 $2"; }
+getstate() { cat $RUN/state 2>/dev/null || echo off; }
+
+lock() {
+	i=0
+	until mkdir $RUN/lock 2>/dev/null; do
+		# stale lock (owner gone)?
+		p=$(cat $RUN/lock/pid 2>/dev/null)
+		[ -n "$p" ] && [ ! -d /proc/$p ] && { rm -rf $RUN/lock; continue; }
+		i=$((i + 1)); [ $i -gt 120 ] && { log "lock timeout"; exit 1; }
+		sleep 1
+	done
+	echo $$ > $RUN/lock/pid
+	trap 'rm -rf $RUN/lock' EXIT
+}
+
+restart_wifis() { initctl restart wifis >> $LOG 2>&1 || { stop wifis; start wifis; } >> $LOG 2>&1; }
+
+wait_upstream() {
+	i=0
+	while [ $i -lt 60 ]; do
+		wpa -i $UP status 2>/dev/null | grep -q '^wpa_state=COMPLETED' && return 0
+		sleep 1; i=$((i + 1))
+	done
+	return 1
+}
+
+upfreq() { iw dev $UP link 2>/dev/null | awk '/freq:/{print $2; exit}'; }
+
+# auto = crossband: hotspot on the band the upstream is NOT using
+pick_freq() {
+	f=$1
+	if [ -z "$f" ] || [ "$f" = auto ]; then
+		u=$(upfreq)
+		if [ -n "$u" ] && [ "$u" -lt 3000 ]; then f=5180; else f=2437; fi
+	fi
+	echo $f
+}
+
+go_if() { iw dev | awk '/Interface/{i=$2} /type P2P-GO/{print i; exit}'; }
+
+write_configs() {
+	GID=$(stat -c %g $CTRL 2>/dev/null || echo 150)
+	sed '/^ctrl_interface=/d' /etc/wpa_supplicant.conf > $RUN/wpa.conf
+	cat >> $RUN/wpa.conf <<-EOF
+	ctrl_interface=DIR=$CTRL GROUP=$GID
+	p2p_disabled=1
+	EOF
+	cat > $RUN/p2p.conf <<-EOF
+	ctrl_interface=DIR=$CTRL GROUP=$GID
+	device_name=Kindle-Repeater
+	device_type=1-0050F204-1
+	p2p_no_group_iface=1
+	p2p_go_ht40=1
+	p2p_go_vht=1
+	p2p_ssid_postfix=-Kindle
+	persistent_reconnect=1
+	EOF
+	# fixed SSID/password = persistent group 0 (phones auto-rejoin)
+	PERSIST=
+	if [ -n "$SSID" ] && [ -n "$PASS" ]; then
+		printf 'network={\n\tssid="%s"\n\tpsk="%s"\n\tproto=RSN\n\tkey_mgmt=WPA-PSK\n\tpairwise=CCMP\n\tauth_alg=OPEN\n\tmode=3\n\tdisabled=2\n}\n' "$SSID" "$PASS" >> $RUN/p2p.conf
+		PERSIST="persistent=0"
+	fi
+	cat > $RUN/wpa_supplicant <<-EOF
+	#!/bin/sh
+	exec $RUN/wpa/lib/ld-musl-armhf.so.1 --library-path $RUN/wpa/lib $RUN/wpa/wpa_supplicant \\
+	  -t -c $RUN/wpa.conf -i $UP -D nl80211 \\
+	  -N -c $RUN/p2p.conf -i $P2PIF -D nl80211 >> $RUN/wpa_supplicant.log 2>&1
+	EOF
+	chmod 755 $RUN/wpa_supplicant
+}
+
+# create the group on $1 MHz and bring up DHCP/NAT/web on it
+group_up() {
+	F=$1
+	OPTS="ht40"; [ "$F" -gt 4000 ] && OPTS="ht40 vht"
+	log "\$ p2p_group_add $PERSIST freq=$F $OPTS"
+	wpa -i $P2PIF p2p_group_add $PERSIST freq=$F $OPTS >> $LOG 2>&1
+	i=0; GO=
+	while [ $i -lt 20 ] && [ -z "$GO" ]; do sleep 1; GO=$(go_if); i=$((i + 1)); done
+	[ -z "$GO" ] && { tail -30 $RUN/wpa_supplicant.log >> $LOG 2>/dev/null; return 1; }
+	echo $GO > $RUN/go_if
+
+	ip addr flush dev $GO 2>/dev/null
+	ip addr add $NET.1/24 dev $GO
+	ip link set $GO up
+
+	DNS=$(ip route | awk '/^default/{print $3; exit}')
+	cat > $RUN/udhcpd.conf <<-EOF
+	start $NET.10
+	end $NET.60
+	interface $GO
+	lease_file $RUN/udhcpd.leases
+	pidfile $RUN/udhcpd.pid
+	auto_time 5
+	opt subnet 255.255.255.0
+	opt router $NET.1
+	opt dns $DNS
+	opt lease 3600
+	EOF
+	touch $RUN/udhcpd.leases
+	udhcpd $RUN/udhcpd.conf >> $LOG 2>&1
+
+	iptables -I INPUT -i $GO -j ACCEPT
+	iptables -I INPUT -i lo -d $NET.1 -j ACCEPT   # let the Kindle itself reach the status page
+	iptables -I FORWARD -i $GO -o $UP -j ACCEPT
+	iptables -I FORWARD -i $UP -o $GO -m state --state RELATED,ESTABLISHED -j ACCEPT
+	iptables -t nat -C POSTROUTING -s $NET.0/24 -o $UP -j MASQUERADE 2>/dev/null ||
+		iptables -t nat -A POSTROUTING -s $NET.0/24 -o $UP -j MASQUERADE
+	echo 1 > /proc/sys/net/ipv4/ip_forward
+
+	# phone status page, bound to the hotspot address only
+	if [ -x $KO/luajit ] && [ -f $EXT/web/server.lua ]; then
+		(cd $KO && setsid nohup ./luajit $EXT/web/server.lua $NET.1 80 >> $RUN/web.log 2>&1 & echo $! > $RUN/web.pid)
+	fi
+	return 0
+}
+
+group_down() {
+	GO=$(cat $RUN/go_if 2>/dev/null); [ -z "$GO" ] && GO=$(go_if)
+	[ -f $RUN/web.pid ] && kill $(cat $RUN/web.pid) 2>/dev/null; rm -f $RUN/web.pid
+	[ -f $RUN/udhcpd.pid ] && kill $(cat $RUN/udhcpd.pid) 2>/dev/null; rm -f $RUN/udhcpd.pid
+	if [ -n "$GO" ]; then
+		iptables -D INPUT -i $GO -j ACCEPT 2>/dev/null
+		iptables -D INPUT -i lo -d $NET.1 -j ACCEPT 2>/dev/null
+		iptables -D FORWARD -i $GO -o $UP -j ACCEPT 2>/dev/null
+		iptables -D FORWARD -i $UP -o $GO -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+		[ -x $RUN/wpa/wpa_cli ] && wpa -i $P2PIF p2p_group_remove $GO >> $LOG 2>&1
+		ip addr flush dev $GO 2>/dev/null
+	fi
+	rm -f $RUN/go_if
+}
+
+do_start() {
+	setstate starting
+	date +%s > $RUN/since
+	log "===== start freq=${1:-$FREQ} ====="
+	# run from tmpfs so USB mass storage can't pull the binaries away
+	rm -rf $RUN/wpa && cp -r $EXT/wpa $RUN/wpa && chmod -R 755 $RUN/wpa
+
+	# MTK gen4m: 'P' = STA+P2P concurrent mode -> driver creates p2p0 next to wlan0
+	[ -d /sys/class/net/$P2PIF ] || { echo P > /dev/wmtWifi; sleep 3; }
+	[ -d /sys/class/net/$P2PIF ] || { setstate failed "driver did not create $P2PIF"; return 1; }
+
+	write_configs
+	say 30 "Repeater: swapping wpa_supplicant..."
+	grep -q ' /usr/bin/wpa_supplicant ' /proc/mounts || mount --bind $RUN/wpa_supplicant /usr/bin/wpa_supplicant
+	restart_wifis
+
+	say 31 "Repeater: waiting for upstream Wi-Fi..."
+	wait_upstream || { setstate failed "upstream Wi-Fi did not reconnect"; return 1; }
+	lipc-set-prop com.lab126.powerd preventScreenSaver 1
+	iw dev $UP set power_save off >> $LOG 2>&1
+
+	F=$(pick_freq "${1:-$FREQ}")
+	say 32 "Repeater: hotspot on $F MHz..."
+	group_up $F || { setstate failed "driver refused hotspot on $F MHz"; return 1; }
+
+	setstate running
+	S=$(wpa -i $P2PIF status | sed -n 's/^ssid=//p')
+	P=$(wpa -i $P2PIF p2p_get_passphrase)
+	log "UP: ssid=$S pass=$P go_freq=$F upstream_freq=$(upfreq)"
+	say 33 "SSID: $S"
+	say 34 "PASS: $P"
+	say 35 "Hotspot $F MHz <- upstream $(upfreq) MHz"
+	return 0
+}
+
+do_stop() {
+	failed=; [ -f $RUN/error ] && failed=$(cat $RUN/error)
+	echo stopping > $RUN/state
+	log "===== stop ====="
+	group_down
+	iptables -t nat -D POSTROUTING -s $NET.0/24 -o $UP -j MASQUERADE 2>/dev/null
+	echo 0 > /proc/sys/net/ipv4/ip_forward
+	cp $RUN/wpa_supplicant.log /mnt/us/repeater-wpa.log 2>/dev/null
+	if grep -q ' /usr/bin/wpa_supplicant ' /proc/mounts; then
+		umount /usr/bin/wpa_supplicant
+		restart_wifis
+	fi
+	lipc-set-prop com.lab126.powerd preventScreenSaver 0
+	rm -f $RUN/since
+	if [ -n "$failed" ]; then setstate failed "$failed"; else setstate off; fi
+	say 36 "Repeater: stopped, stock Wi-Fi restored."
+}
+
+do_band() {
+	[ "$(getstate)" = running ] || { echo "not running"; return 1; }
+	F=$(pick_freq "$1")
+	setstate starting
+	log "===== band -> $F ====="
+	write_configs   # refresh SSID/password from repeater.conf
+	group_down
+	wpa -i $P2PIF reconfigure >> $LOG 2>&1
+	group_up $F || { setstate failed "driver refused hotspot on $F MHz"; return 1; }
+	setstate running
+}
+
+do_status() {
+	st=$(getstate)
+	echo "state=$st"
+	echo "error=$(cat $RUN/error 2>/dev/null)"
+	echo "since=$(cat $RUN/since 2>/dev/null)"
+	echo "now=$(date +%s)"
+	echo "conf_ssid=$SSID"
+	echo "conf_pass=$PASS"
+	echo "conf_freq=$FREQ"
+	iw dev $UP link 2>/dev/null | awk '
+		/^Connected/ {print "up_bssid=" $3}
+		/SSID:/ {sub(/^[ \t]*SSID: /,""); print "up_ssid=" $0}
+		/freq:/ {print "up_freq=" $2}
+		/signal:/ {print "up_signal=" $2}
+		/tx bitrate:/ {print "up_bitrate=" $3}'
+	echo "battery=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)"
+	echo "charging=$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)"
+	GO=$(cat $RUN/go_if 2>/dev/null)
+	[ "$st" = running ] && [ -n "$GO" ] || return 0
+	echo "go_if=$GO"
+	echo "go_ssid=$(iw dev $GO info | sed -n 's/^[ \t]*ssid //p')"
+	echo "go_freq=$(wpa -i $P2PIF status 2>/dev/null | sed -n 's/^freq=//p')"
+	echo "go_pass=$(wpa -i $P2PIF p2p_get_passphrase 2>/dev/null)"
+	echo "rx_bytes=$(cat /sys/class/net/$GO/statistics/rx_bytes)"
+	echo "tx_bytes=$(cat /sys/class/net/$GO/statistics/tx_bytes)"
+	# clients: mac|ip|hostname|signal|connected_secs
+	[ -f $RUN/udhcpd.pid ] && kill -USR1 $(cat $RUN/udhcpd.pid) 2>/dev/null
+	dumpleases -f $RUN/udhcpd.leases 2>/dev/null | awk 'NR>1{print tolower($1), $2, $3}' > $RUN/leases.txt
+	iw dev $GO station dump 2>/dev/null | awk '
+		/^Station/ {if (m) print m, s, t; m=$2; s=""; t=""}
+		/signal:/ && !/avg/ {s=$2}
+		/connected time:/ {t=$3}
+		END {if (m) print m, s, t}' | while read mac sig secs; do
+		ip=$(awk -v m="$mac" -v d="$GO" '$4==m && $6==d {print $1; exit}' /proc/net/arp)
+		host=$(awk -v m="$mac" '$1==m {print $3; exit}' $RUN/leases.txt)
+		[ -z "$ip" ] && ip=$(awk -v m="$mac" '$1==m {print $2; exit}' $RUN/leases.txt)
+		echo "client=$mac|$ip|$host|$sig|$secs"
+	done
+}
+
+cmd=$1; [ $# -gt 0 ] && shift
+case "$cmd" in
+start)  lock; [ "$(getstate)" = running ] && { echo "already running"; exit 0; }
+        do_start "$1" || do_stop ;;
+stop)   lock; do_stop ;;
+band)   lock; do_band "$1" ;;
+status) do_status ;;
+test)   lock
+        SECS=${2:-300}
+        if do_start "$1"; then
+            t=0
+            while [ $t -lt $SECS ]; do sleep 30; t=$((t + 30)); do_status | grep -E '^(up_|client)' | tr '\n' ' ' >> $LOG; echo >> $LOG; done
+        fi
+        do_stop ;;
+*) echo "usage: $0 start [freq|auto] | stop | band <freq|auto> | status | test [freq] [secs]" ;;
+esac

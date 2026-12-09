@@ -1,0 +1,4 @@
+.DS_Store
+# raw probe output contains local network details (SSIDs, MACs, serials)
+results/
+*.log

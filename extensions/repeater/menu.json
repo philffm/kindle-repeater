@@ -1,0 +1,79 @@
+{
+ "items": [
+  {
+   "name": "Repeater",
+   "priority": 1,
+   "items": [
+    {
+     "name": "Start repeater (hotspot 2.4 GHz)",
+     "priority": 1,
+     "action": "/bin/sh",
+     "params": "-c \"setsid nohup sh /mnt/us/extensions/repeater/bin/repeater.sh start 2437 >/dev/null 2>&1 &\"",
+     "exitmenu": true,
+     "refresh": false,
+     "internal": "status starting, see screen"
+    },
+    {
+     "name": "Start repeater (hotspot 5 GHz)",
+     "priority": 2,
+     "action": "/bin/sh",
+     "params": "-c \"setsid nohup sh /mnt/us/extensions/repeater/bin/repeater.sh start 5180 >/dev/null 2>&1 &\"",
+     "exitmenu": true,
+     "refresh": false,
+     "internal": "status starting, see screen"
+    },
+    {
+     "name": "Stop repeater / restore Wi-Fi",
+     "priority": 3,
+     "action": "/bin/sh",
+     "params": "-c \"setsid nohup sh /mnt/us/extensions/repeater/bin/repeater.sh stop >/dev/null 2>&1 &\"",
+     "exitmenu": true,
+     "refresh": false,
+     "internal": "status stopping"
+    },
+    {
+     "name": "Diagnostics",
+     "priority": 9,
+     "items": [
+      {
+       "name": "Test 2.4 GHz hotspot (5 min, auto-stop)",
+       "priority": 1,
+       "action": "/bin/sh",
+       "params": "-c \"setsid nohup sh /mnt/us/extensions/repeater/bin/repeater.sh test 2437 300 >/dev/null 2>&1 &\"",
+       "exitmenu": true,
+       "refresh": false,
+       "internal": "status test running"
+      },
+      {
+       "name": "Wi-Fi probe (-> probe.txt)",
+       "priority": 2,
+       "action": "/bin/sh",
+       "params": "-c \"sh /mnt/us/extensions/repeater/bin/probe.sh > /mnt/us/probe.txt 2>&1\"",
+       "exitmenu": false,
+       "refresh": false,
+       "internal": "status probe done"
+      },
+      {
+       "name": "Concurrency probe (-> probe2.txt)",
+       "priority": 3,
+       "action": "/bin/sh",
+       "params": "-c \"sh /mnt/us/extensions/repeater/bin/probe2.sh > /mnt/us/probe2.txt 2>&1\"",
+       "exitmenu": false,
+       "refresh": false,
+       "internal": "status probe2 done"
+      },
+      {
+       "name": "P2P + firewall probe (-> probe3.txt)",
+       "priority": 4,
+       "action": "/bin/sh",
+       "params": "-c \"sh /mnt/us/extensions/repeater/bin/probe3.sh > /mnt/us/probe3.txt 2>&1\"",
+       "exitmenu": false,
+       "refresh": false,
+       "internal": "status probe3 done"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
