@@ -298,7 +298,8 @@ function RepeaterScreen:build()
     if running then
         local ssid, pass = s.go_ssid or c.SSID, s.go_pass or c.PASS
         local qr_size = Screen:scaleBySize(112)
-        local tw = w - qr_size - gap - 2 * (Size.border.thick + Screen:scaleBySize(12))
+        local qr2_size = Screen:scaleBySize(76)
+        local tw = w - qr_size - qr2_size - 2 * gap - 2 * (Size.border.thick + Screen:scaleBySize(12))
         add(self:card(w, {
             HorizontalGroup:new{
                 align = "center",
@@ -311,7 +312,14 @@ function RepeaterScreen:build()
                     TextBoxWidget:new{ text = ssid, face = self.face_mono, bold = true, width = tw },
                     TextBoxWidget:new{ text = pass, face = self.face_mono, bold = true, width = tw },
                     VerticalSpan:new{ width = Screen:scaleBySize(6) },
-                    TextBoxWidget:new{ text = _("Scan the code or type the password. Status page: http://192.168.49.1"), face = self.face_small, width = tw },
+                    TextBoxWidget:new{ text = _("Scan to join, or type the password."), face = self.face_small, width = tw },
+                },
+                HorizontalSpan:new{ width = gap },
+                VerticalGroup:new{
+                    align = "center",
+                    QRWidget:new{ text = "http://192.168.49.1", width = qr2_size, height = qr2_size },
+                    VerticalSpan:new{ width = Screen:scaleBySize(4) },
+                    self:label(_("MANAGE")),
                 },
             },
         }))
