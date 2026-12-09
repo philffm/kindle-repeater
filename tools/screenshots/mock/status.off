@@ -1,0 +1,12 @@
+state=off
+error=
+now=1796824792
+conf_ssid=DIRECT-l2-Kindle
+conf_pass=example-pass-123
+conf_freq=auto
+up_ssid=HomeNet_5G
+up_freq=5220
+up_signal=-62
+up_bitrate=433
+battery=82
+charging=0

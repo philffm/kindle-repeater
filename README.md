@@ -4,6 +4,14 @@ Turn a jailbroken **Kindle (11th gen, 2024)** into a **crossband Wi-Fi repeater*
 
 Tested on firmware 5.17.1.0.3 with KOReader and KUAL. Other models and firmware are untested.
 
+## Screenshots
+
+| KOReader, running | KOReader, off | Phone page |
+|---|---|---|
+| <img src="docs/kindle-running.png" width="260"> | <img src="docs/kindle-off.png" width="260"> | <img src="docs/phone.png" width="200"> |
+
+The images use made-up network names and passwords. `tools/screenshots/make.sh /path/to/KOReader.app` renders the KOReader ones with the real plugin in KOReader's desktop build and a fake backend; the phone page is `extensions/repeater/web/index.html` with mock data.
+
 ## How it works
 
 The Kindle's MediaTek Wi-Fi driver doesn't allow a plain access point next to the client interface, but it does allow a **P2P group owner** (`p2p0`) beside `wlan0`. The repeater uses that:
@@ -26,6 +34,7 @@ Nothing is permanent: a reboot undoes the supplicant swap.
 | `extensions/repeater/wpa/` | Alpine wpa_supplicant + libs (see `SOURCE.txt`) |
 | `koreader/repeater.koplugin/` | KOReader screen: Settings → Network → Wi-Fi repeater |
 | `extensions/repeater/bin/probe*.sh` | Read-only probes used to explore the device |
+| `tools/screenshots/` | Script and fake backend that render the README screenshots |
 
 ## Install
 

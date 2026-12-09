@@ -36,7 +36,7 @@ local logger = require("logger")
 local _ = require("gettext")
 local Screen = Device.screen
 
-local EXT = "/mnt/us/extensions/repeater"
+local EXT = os.getenv("REPEATER_EXT") or "/mnt/us/extensions/repeater" -- override only for screenshots
 local SCRIPT = EXT .. "/bin/repeater.sh"
 local CONF = EXT .. "/repeater.conf"
 
@@ -481,21 +481,23 @@ function Repeater:init()
     self.ui.menu:registerToMainMenu(self)
 end
 
+function Repeater:open()
+    if not Backend.installed() then
+        UIManager:show(InfoMessage:new{ text = _("Repeater backend not found in ") .. EXT .. "." })
+        return
+    end
+    local ok, err = pcall(function() UIManager:show(RepeaterScreen:new{}) end)
+    if not ok then
+        logger.err("Repeater: failed to open screen:", err)
+        UIManager:show(InfoMessage:new{ text = "Repeater: " .. tostring(err) })
+    end
+end
+
 function Repeater:addToMainMenu(menu_items)
     menu_items.wifi_repeater = {
         text = _("Wi-Fi repeater"),
         sorting_hint = "network",
-        callback = function()
-            if not Backend.installed() then
-                UIManager:show(InfoMessage:new{ text = _("Repeater backend not found in /mnt/us/extensions/repeater.") })
-                return
-            end
-            local ok, err = pcall(function() UIManager:show(RepeaterScreen:new{}) end)
-            if not ok then
-                logger.err("Repeater: failed to open screen:", err)
-                UIManager:show(InfoMessage:new{ text = "Repeater: " .. tostring(err) })
-            end
-        end,
+        callback = function() self:open() end,
     }
 end
 
