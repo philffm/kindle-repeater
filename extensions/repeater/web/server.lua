@@ -111,6 +111,21 @@ while true do
                 else
                     respond(c, "400 Bad Request", "application/json", '{"ok":false}')
                 end
+            elseif method == "POST" and path:match("^/api/config%?") then
+                -- one setting per request: autostop=<min>, minbatt=<percent>, adblock=0|1 (values are whitelisted)
+                local k, v = path:match("^/api/config%?(%a+)=(%d+)$")
+                local allowed = {
+                    autostop = { ["0"] = 1, ["60"] = 1, ["120"] = 1, ["240"] = 1, ["480"] = 1 },
+                    minbatt = { ["0"] = 1, ["10"] = 1, ["15"] = 1, ["20"] = 1, ["30"] = 1 },
+                    adblock = { ["0"] = 1, ["1"] = 1 },
+                }
+                if k and allowed[k] and allowed[k][v] then
+                    if k == "adblock" then spawn("filter " .. (v == "1" and "on" or "off"))
+                    else spawn("set " .. k:upper() .. " " .. v) end
+                    respond(c, "200 OK", "application/json", '{"ok":true}')
+                else
+                    respond(c, "400 Bad Request", "application/json", '{"ok":false}')
+                end
             else
                 respond(c, "404 Not Found", "text/plain", "not found")
             end

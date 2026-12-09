@@ -21,3 +21,6 @@ client=aa:bb:cc:66:77:88|192.168.49.18|Laptop|-55|60
 autostop=120
 minbatt=15
 autostop_left=6300
+adblock=1
+dns_total=1840
+dns_blocked=312

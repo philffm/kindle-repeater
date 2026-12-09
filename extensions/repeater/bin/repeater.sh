@@ -23,6 +23,7 @@ CTRL=/var/run/wpa_supplicant
 SSID= PASS= FREQ=auto
 AUTOSTOP=0   # minutes until the repeater switches itself off (0 = never)
 MINBATT=15   # stop below this battery % unless charging (0 = never)
+ADBLOCK=0    # 1 = block ads and trackers for devices on the hotspot (DNS filter)
 [ -f $EXT/repeater.conf ] && . $EXT/repeater.conf
 mkdir -p $RUN
 
@@ -103,6 +104,23 @@ write_configs() {
 }
 
 # create the group on $1 MHz and bring up DHCP/NAT/web on it
+# DNS forwarder (+ blocklist). Always runs while the hotspot is up; blocks only while $RUN/dns.block exists.
+dns_up() {
+	[ -x $KO/luajit ] && [ -f $EXT/web/dns.lua ] || return 0
+	[ -f $RUN/dns.pid ] && [ -d /proc/$(cat $RUN/dns.pid) ] && return 0
+	if [ "$ADBLOCK" = 1 ]; then touch $RUN/dns.block; else rm -f $RUN/dns.block; fi
+	(cd $KO && setsid nohup ./luajit $EXT/web/dns.lua $NET.1 $EXT/blocklist.txt $RUN/dns.block $RUN/dns.stats >> $RUN/dns.log 2>&1 & echo $! > $RUN/dns.pid)
+	GO=$(cat $RUN/go_if 2>/dev/null)
+	# devices with their own DNS server (8.8.8.8 ...) go through the filter too
+	iptables -t nat -C PREROUTING -i $GO -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null ||
+		iptables -t nat -I PREROUTING -i $GO -p udp --dport 53 -j REDIRECT --to-ports 53
+}
+dns_down() {
+	GO=$(cat $RUN/go_if 2>/dev/null); [ -z "$GO" ] && GO=$(go_if)
+	[ -f $RUN/dns.pid ] && kill $(cat $RUN/dns.pid) 2>/dev/null; rm -f $RUN/dns.pid $RUN/dns.block $RUN/dns.stats
+	[ -n "$GO" ] && iptables -t nat -D PREROUTING -i $GO -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null
+}
+
 group_up() {
 	F=$1
 	OPTS="ht40"; [ "$F" -gt 4000 ] && OPTS="ht40 vht"
@@ -117,7 +135,8 @@ group_up() {
 	ip addr add $NET.1/24 dev $GO
 	ip link set $GO up
 
-	DNS=$(ip route | awk '/^default/{print $3; exit}')
+	# every client asks the Kindle's own DNS forwarder (blocks only while ADBLOCK=1); without LuaJIT fall back to the router
+	if [ -x $KO/luajit ] && [ -f $EXT/web/dns.lua ]; then DNS=$NET.1; else DNS=$(ip route | awk '/^default/{print $3; exit}'); fi
 	cat > $RUN/udhcpd.conf <<-EOF
 	start $NET.10
 	end $NET.60
@@ -141,6 +160,7 @@ group_up() {
 		iptables -t nat -A POSTROUTING -s $NET.0/24 -o $UP -j MASQUERADE
 	echo 1 > /proc/sys/net/ipv4/ip_forward
 
+	dns_up
 	# phone status page, bound to the hotspot address only
 	if [ -x $KO/luajit ] && [ -f $EXT/web/server.lua ]; then
 		(cd $KO && setsid nohup ./luajit $EXT/web/server.lua $NET.1 80 >> $RUN/web.log 2>&1 & echo $! > $RUN/web.pid)
@@ -151,6 +171,7 @@ group_up() {
 group_down() {
 	GO=$(cat $RUN/go_if 2>/dev/null); [ -z "$GO" ] && GO=$(go_if)
 	[ -f $RUN/web.pid ] && kill $(cat $RUN/web.pid) 2>/dev/null; rm -f $RUN/web.pid
+	dns_down
 	[ -f $RUN/udhcpd.pid ] && kill $(cat $RUN/udhcpd.pid) 2>/dev/null; rm -f $RUN/udhcpd.pid
 	if [ -n "$GO" ]; then
 		iptables -D INPUT -i $GO -j ACCEPT 2>/dev/null
@@ -182,6 +203,7 @@ do_start() {
 	say 31 "Repeater: waiting for upstream Wi-Fi..."
 	wait_upstream || { setstate failed "upstream Wi-Fi did not reconnect"; return 1; }
 	lipc-set-prop com.lab126.powerd preventScreenSaver 1
+	echo repeater > /sys/power/wake_lock 2>/dev/null   # no deep sleep while the repeater runs
 	iw dev $UP set power_save off >> $LOG 2>&1
 
 	F=$(pick_freq "${1:-$FREQ}")
@@ -215,6 +237,7 @@ do_stop() {
 		restart_wifis
 	fi
 	lipc-set-prop com.lab126.powerd preventScreenSaver 0
+	echo repeater > /sys/power/wake_unlock 2>/dev/null
 	rm -f $RUN/since
 	if [ -n "$failed" ]; then setstate failed "$failed"; else setstate off; fi
 	say 36 "Repeater: stopped, stock Wi-Fi restored."
@@ -243,6 +266,8 @@ do_status() {
 	echo "conf_freq=$FREQ"
 	echo "autostop=$AUTOSTOP"
 	echo "minbatt=$MINBATT"
+	echo "adblock=$ADBLOCK"
+	[ "$st" = running ] && [ -f $RUN/dns.stats ] && { read dt db < $RUN/dns.stats; echo "dns_total=${dt:-0}"; echo "dns_blocked=${db:-0}"; }
 	echo "last_stop=$(cat $RUN/last_stop 2>/dev/null)"
 	if [ "$st" = running ] && [ "${AUTOSTOP:-0}" -gt 0 ] 2>/dev/null; then
 		echo "autostop_left=$(( $(cat $RUN/since) + AUTOSTOP * 60 - $(date +%s) ))"
@@ -294,13 +319,33 @@ health() {
 	sync
 }
 
+# every 30 s while running: stay awake, keep the upstream link, keep the DNS forwarder alive
+keepalive() {
+	lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null
+	iw dev $UP set power_save off 2>/dev/null
+	if iw dev $UP link 2>/dev/null | grep -q "^Not connected"; then
+		miss=$((miss + 1))
+		if [ $miss -ge 2 ]; then log "watchdog: upstream lost, reconnecting"; wpa -i $UP reconnect >> $LOG 2>&1; miss=0; fi
+	else
+		miss=0
+	fi
+	if [ -f $RUN/dns.pid ] && [ ! -d /proc/$(cat $RUN/dns.pid) ]; then log "watchdog: dns forwarder died, restarting"; rm -f $RUN/dns.pid; dns_up; fi
+}
+
+# set_conf KEY VALUE: change or add one line of repeater.conf (password and name stay untouched)
+set_conf() {
+	if grep -q "^$1=" $EXT/repeater.conf 2>/dev/null; then sed -i "s/^$1=.*/$1=$2/" $EXT/repeater.conf; else echo "$1=$2" >> $EXT/repeater.conf; fi
+}
+
 do_watchdog() {
+	miss=0
 	echo $$ > $RUN/watchdog.pid
 	while [ "$(getstate)" = running ]; do
 		sleep 30
 		[ "$(getstate)" = running ] || break
 		[ -f $EXT/repeater.conf ] && . $EXT/repeater.conf   # pick up changes made while running
 		health
+		keepalive
 		reason=
 		bat=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
 		chg=$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)
@@ -328,6 +373,14 @@ stop)   lock; do_stop ;;
 band)   lock; do_band "$1" ;;
 status) do_status ;;
 watchdog) do_watchdog ;;
+filter) # filter on|off : switch the ad/tracker filter, also while running
+        case "$1" in on) v=1;; off) v=0;; *) echo "usage: filter on|off"; exit 1;; esac
+        set_conf ADBLOCK $v
+        if [ $v = 1 ]; then touch $RUN/dns.block; else rm -f $RUN/dns.block; fi ;;
+set)    # set AUTOSTOP|MINBATT <number>
+        case "$1" in AUTOSTOP|MINBATT) ;; *) echo "bad key"; exit 1;; esac
+        case "$2" in ''|*[!0-9]*) echo "bad value"; exit 1;; esac
+        set_conf "$1" "$2" ;;
 test)   lock
         SECS=${2:-300}
         if do_start "$1"; then

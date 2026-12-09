@@ -36,6 +36,16 @@ h1{margin:0;font-size:28px;font-weight:800}
 .seg button{min-height:44px;border:0;font:inherit;font-size:15px;font-weight:700;background:#fff;color:#000;cursor:pointer}
 .seg button+button{border-left:2px solid #000}
 .seg button[aria-pressed=true]{background:#000;color:#fff}
+.seg5{grid-template-columns:repeat(5,minmax(0,1fr))}
+.seg5 button{font-size:14px}
+.opt{display:flex;flex-direction:column;gap:6px}
+.opt .t{display:flex;justify-content:space-between;align-items:baseline;font-size:15px;font-weight:700}
+.opt .t small{font-weight:400;font-size:13px;color:#444}
+.toggle{min-height:56px;border-radius:10px;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:12px;border:2px solid #000;background:#fff;color:#000;font:inherit;text-align:left;cursor:pointer}
+.toggle[aria-pressed=true]{background:#000;color:#fff}
+.toggle b{display:block;font-size:15px}
+.toggle small{font-size:12px}
+.box{flex:none;width:28px;height:28px;border:3px solid currentColor;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:800;line-height:1}
 .note{font-size:13px;color:#444}
 .grow{flex:1}
 .stop{min-height:56px;border-radius:14px;font:inherit;font-size:18px;font-weight:800;border:3px solid #000;background:#fff;color:#000;cursor:pointer}
@@ -80,6 +90,31 @@ h1{margin:0;font-size:28px;font-weight:800}
 <button data-f="auto" aria-pressed="false">Auto</button>
 </div>
 <div class="note">Changing the band restarts the hotspot; devices reconnect in about 10 s. Auto picks the band the Kindle isn’t using upstream.</div>
+</div>
+
+<div class="card band">
+<div class="eyebrow">SAFETY</div>
+<div class="opt">
+<div class="t">Auto-stop <small id="stopsIn">never</small></div>
+<div class="seg seg5" role="group" aria-label="Auto-stop" data-key="autostop">
+<button data-v="0" aria-pressed="false">Never</button><button data-v="60" aria-pressed="false">1 h</button><button data-v="120" aria-pressed="false">2 h</button><button data-v="240" aria-pressed="false">4 h</button><button data-v="480" aria-pressed="false">8 h</button>
+</div>
+</div>
+<div class="opt">
+<div class="t">Battery guard <small id="battNow">Kindle at —</small></div>
+<div class="seg seg5" role="group" aria-label="Battery guard" data-key="minbatt">
+<button data-v="0" aria-pressed="false">Off</button><button data-v="10" aria-pressed="false">10%</button><button data-v="15" aria-pressed="false">15%</button><button data-v="20" aria-pressed="false">20%</button><button data-v="30" aria-pressed="false">30%</button>
+</div>
+</div>
+</div>
+
+<div class="card band">
+<div class="eyebrow">FILTERS</div>
+<button class="toggle" id="adblock" aria-pressed="false">
+<span><b>Block ads &amp; trackers</b><small id="adStats">For every device on the hotspot</small></span>
+<span class="box" id="adBox"></span>
+</button>
+<div class="note">Applies to a device after it reconnects. Apps that use encrypted DNS can bypass the filter.</div>
 </div>
 
 <div class="grow"></div>
@@ -130,16 +165,42 @@ function render(s) {
     row.append(left, sig); list.append(row);
   }
 
-  for (const b of document.querySelectorAll('.seg button')) {
+  for (const b of document.querySelectorAll('.seg[aria-label="Hotspot band"] button')) {
     const f = b.dataset.f;
     const on = pending ? f === pending : (f !== 'auto' && Number(f) === s.go_freq);
     b.setAttribute('aria-pressed', on);
   }
   if (pending && s.state === 'running') pending = null;
+
+  const cfg = { autostop: s.autostop, minbatt: s.minbatt };
+  for (const g of document.querySelectorAll('.seg[data-key]')) {
+    const key = g.dataset.key, cur = held[key] ?? String(cfg[key] ?? '0');
+    for (const b of g.querySelectorAll('button')) b.setAttribute('aria-pressed', b.dataset.v === cur);
+  }
+  const left = s.autostop_left;
+  $('stopsIn').textContent = s.state === 'running' && s.autostop > 0 && left != null
+    ? 'stops in ' + (left >= 3600 ? Math.floor(left / 3600) + ' h ' + Math.ceil((left % 3600) / 60) + ' min' : Math.max(0, Math.ceil(left / 60)) + ' min') : (Number(s.autostop) > 0 ? 'on' : 'never');
+  $('battNow').textContent = 'Kindle at ' + (s.battery ?? '—') + '%';
+  const ad = held.adblock ?? String(s.adblock ?? 0);
+  $('adblock').setAttribute('aria-pressed', ad === '1');
+  $('adBox').textContent = ad === '1' ? '✓' : '';
+  $('adStats').textContent = ad === '1' && s.dns_total != null
+    ? s.dns_blocked + ' of ' + s.dns_total + ' lookups blocked' : 'For every device on the hotspot';
   $('stop').disabled = s.state !== 'running';
 }
 
-for (const b of document.querySelectorAll('.seg button')) {
+const held = {};  // value just chosen, shown until the Kindle confirms it
+async function setConfig(key, v) {
+  held[key] = v;
+  await fetch('/api/config?' + key + '=' + v, { method: 'POST' }).catch(() => {});
+  setTimeout(() => { delete held[key]; poll(); }, 2500);
+  poll();
+}
+for (const b of document.querySelectorAll('.seg[data-key] button')) {
+  b.addEventListener('click', () => setConfig(b.parentElement.dataset.key, b.dataset.v));
+}
+$('adblock').addEventListener('click', () => setConfig('adblock', $('adblock').getAttribute('aria-pressed') === 'true' ? '0' : '1'));
+for (const b of document.querySelectorAll('.seg[aria-label="Hotspot band"] button')) {
   b.addEventListener('click', async () => {
     pending = b.dataset.f;
     await fetch('/api/band?f=' + b.dataset.f, { method: 'POST' }).catch(() => {});

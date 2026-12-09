@@ -9,6 +9,7 @@ works from KUAL and keeps running when KOReader is closed).
 
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
+local ButtonDialog = require("ui/widget/buttondialog")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
 local Font = require("ui/font")
@@ -73,7 +74,7 @@ function Backend.run(args)
 end
 
 function Backend.readConf()
-    local c = { SSID = "", PASS = "", FREQ = "auto", AUTOSTOP = "0", MINBATT = "15" }
+    local c = { SSID = "", PASS = "", FREQ = "auto", AUTOSTOP = "0", MINBATT = "15", ADBLOCK = "0" }
     local f = io.open(CONF, "r")
     if f then
         for line in f:lines() do
@@ -94,6 +95,8 @@ function Backend.writeConf(c)
     f:write(string.format("FREQ=%s\n", c.FREQ))
     f:write("# switch the repeater off after N minutes (0 = never) and below N % battery unless charging (0 = never)\n")
     f:write(string.format("AUTOSTOP=%s\nMINBATT=%s\n", c.AUTOSTOP or "0", c.MINBATT or "15"))
+    f:write("# 1 = block ads and trackers for devices on the hotspot (DNS filter)\n")
+    f:write(string.format("ADBLOCK=%s\n", c.ADBLOCK or "0"))
     f:close()
     return true
 end
@@ -237,38 +240,10 @@ function RepeaterScreen:build()
     end
     add(VerticalGroup:new{ align = "left", self:label(_("HOTSPOT BAND")), VerticalSpan:new{ width = Screen:scaleBySize(6) }, bands })
 
-    -- safety: auto-stop timer and battery guard (tap to cycle through the options)
-    local function cycle(key, options, label)
-        local cur_v = tostring(c[key] or options[1].v)
-        local idx = 1
-        for i, o in ipairs(options) do if o.v == cur_v then idx = i end end
-        return Button:new{
-            text = label(options[idx]),
-            width = math.floor((w - gap) / 2),
-            padding_v = Screen:scaleBySize(12),
-            text_font_size = 17,
-            callback = function()
-                local nxt = options[idx % #options + 1]
-                local conf = Backend.readConf()
-                conf[key] = nxt.v
-                Backend.writeConf(conf)
-                self:refresh(false)
-            end,
-        }
-    end
     local left = ""
     if running and s.autostop_left and tonumber(s.autostop_left) then
         left = string.format(_(" · stops in %d min"), math.max(0, math.ceil(tonumber(s.autostop_left) / 60)))
     end
-    -- only while off: while running the screen needs the room for the device list
-    if not running then add(VerticalGroup:new{ align = "left", self:label(_("SAFETY")), VerticalSpan:new{ width = Screen:scaleBySize(6) },
-        HorizontalGroup:new{
-            cycle("AUTOSTOP", { { v = "0", t = _("never") }, { v = "60", t = "1 h" }, { v = "120", t = "2 h" }, { v = "240", t = "4 h" }, { v = "480", t = "8 h" } },
-                function(o) return _("Auto-stop: ") .. o.t end),
-            HorizontalSpan:new{ width = gap },
-            cycle("MINBATT", { { v = "0", t = _("off") }, { v = "10", t = "10%" }, { v = "15", t = "15%" }, { v = "20", t = "20%" }, { v = "30", t = "30%" } },
-                function(o) return _("Stop below: ") .. o.t end),
-        } }) end
     if s.last_stop and s.last_stop ~= "" and not running then
         add(TextBoxWidget:new{ text = _("Stopped automatically: ") .. s.last_stop, face = self.face_small, width = w })
     end
@@ -289,6 +264,7 @@ function RepeaterScreen:build()
         TextBoxWidget:new{ text = running and (s.go_ssid or "") or _("Off"), face = self.face, bold = true, width = cw },
         TextWidget:new{ text = running and bandLabel(s.go_freq) or (_("Will use ") .. (c.FREQ == "auto" and _("crossband") or bandLabel(c.FREQ))), face = self.face_small },
         TextWidget:new{ text = running and string.format(_("%d device(s)"), #s.clients) .. left or _("No devices"), face = self.face_small },
+        running and s.adblock == "1" and TextWidget:new{ text = string.format(_("Ad filter · %s blocked"), s.dns_blocked or "0"), face = self.face_small } or VerticalSpan:new{ width = 0 },
         Button:new{ text = _("Name & password"), width = cw, text_font_size = 16, enabled = not busy,
             callback = function() self:editHotspot() end },
     }, not running)
@@ -364,6 +340,8 @@ function RepeaterScreen:build()
         width = self.dimen.w,
         title = string.format(_("Wi-Fi repeater · battery %s%%%s"), s.battery or "?", s.charging == "1" and "+" or ""),
         with_bottom_line = true,
+        left_icon = "appbar.settings",
+        left_icon_tap_callback = function() self:openOptions() end,
         close_callback = function() self:onClose() end,
         show_parent = self,
     }
@@ -430,6 +408,38 @@ function RepeaterScreen:setBand(id)
     else
         self:refresh(false)
     end
+end
+
+-- Options: auto-stop, battery guard, ad/tracker filter (each tap moves to the next value)
+function RepeaterScreen:openOptions()
+    local c = Backend.readConf()
+    local running = self.status.state == "running"
+    local AUTOSTOP = { { "0", _("never") }, { "60", "1 h" }, { "120", "2 h" }, { "240", "4 h" }, { "480", "8 h" } }
+    local MINBATT = { { "0", _("off") }, { "10", "10%" }, { "15", "15%" }, { "20", "20%" }, { "30", "30%" } }
+    local function label(list, v) for _, o in ipairs(list) do if o[1] == tostring(v) then return o[2] end end return tostring(v) end
+    local function nextv(list, v)
+        for i, o in ipairs(list) do if o[1] == tostring(v) then return list[i % #list + 1][1] end end
+        return list[1][1]
+    end
+    local dialog
+    local function reopen() UIManager:close(dialog); self:openOptions(); self:refresh(false) end
+    dialog = ButtonDialog:new{
+        title = _("Repeater options"),
+        buttons = {
+            { { text = _("Auto-stop: ") .. label(AUTOSTOP, c.AUTOSTOP), callback = function()
+                local conf = Backend.readConf(); conf.AUTOSTOP = nextv(AUTOSTOP, conf.AUTOSTOP); Backend.writeConf(conf); reopen() end } },
+            { { text = _("Stop below battery: ") .. label(MINBATT, c.MINBATT), callback = function()
+                local conf = Backend.readConf(); conf.MINBATT = nextv(MINBATT, conf.MINBATT); Backend.writeConf(conf); reopen() end } },
+            { { text = (c.ADBLOCK == "1" and "[x] " or "[ ] ") .. _("Block ads & trackers"), callback = function()
+                local conf = Backend.readConf()
+                conf.ADBLOCK = conf.ADBLOCK == "1" and "0" or "1"
+                Backend.writeConf(conf)
+                if running then Backend.run("filter " .. (conf.ADBLOCK == "1" and "on" or "off")) end
+                reopen() end } },
+            { { text = _("Close"), callback = function() UIManager:close(dialog) end } },
+        },
+    }
+    UIManager:show(dialog)
 end
 
 function RepeaterScreen:changeUpstream()

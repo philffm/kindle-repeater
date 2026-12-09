@@ -13,3 +13,4 @@ charging=0
 autostop=0
 minbatt=15
 last_stop=Battery below 15%
+adblock=0
