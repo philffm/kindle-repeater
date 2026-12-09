@@ -21,6 +21,8 @@ UP=wlan0
 P2PIF=p2p0
 CTRL=/var/run/wpa_supplicant
 SSID= PASS= FREQ=auto
+AUTOSTOP=0   # minutes until the repeater switches itself off (0 = never)
+MINBATT=15   # stop below this battery % unless charging (0 = never)
 [ -f $EXT/repeater.conf ] && . $EXT/repeater.conf
 mkdir -p $RUN
 
@@ -187,6 +189,8 @@ do_start() {
 	group_up $F || { setstate failed "driver refused hotspot on $F MHz"; return 1; }
 
 	setstate running
+	rm -f $RUN/last_stop
+	setsid nohup sh $EXT/bin/repeater.sh watchdog >/dev/null 2>&1 &
 	S=$(wpa -i $P2PIF status | sed -n 's/^ssid=//p')
 	P=$(wpa -i $P2PIF p2p_get_passphrase)
 	log "UP: ssid=$S pass=$P go_freq=$F upstream_freq=$(upfreq)"
@@ -199,6 +203,8 @@ do_start() {
 do_stop() {
 	failed=; [ -f $RUN/error ] && failed=$(cat $RUN/error)
 	echo stopping > $RUN/state
+	[ -f $RUN/watchdog.pid ] && [ "$(cat $RUN/watchdog.pid)" != "$$" ] && kill $(cat $RUN/watchdog.pid) 2>/dev/null; rm -f $RUN/watchdog.pid
+	if [ -n "$STOP_REASON" ]; then echo "$STOP_REASON" > $RUN/last_stop; else rm -f $RUN/last_stop; fi
 	log "===== stop ====="
 	group_down
 	iptables -t nat -D POSTROUTING -s $NET.0/24 -o $UP -j MASQUERADE 2>/dev/null
@@ -235,6 +241,12 @@ do_status() {
 	echo "conf_ssid=$SSID"
 	echo "conf_pass=$PASS"
 	echo "conf_freq=$FREQ"
+	echo "autostop=$AUTOSTOP"
+	echo "minbatt=$MINBATT"
+	echo "last_stop=$(cat $RUN/last_stop 2>/dev/null)"
+	if [ "$st" = running ] && [ "${AUTOSTOP:-0}" -gt 0 ] 2>/dev/null; then
+		echo "autostop_left=$(( $(cat $RUN/since) + AUTOSTOP * 60 - $(date +%s) ))"
+	fi
 	iw dev $UP link 2>/dev/null | awk '
 		/^Connected/ {print "up_bssid=" $3}
 		/SSID:/ {sub(/^[ \t]*SSID: /,""); print "up_ssid=" $0}
@@ -254,16 +266,48 @@ do_status() {
 	# clients: mac|ip|hostname|signal|connected_secs
 	[ -f $RUN/udhcpd.pid ] && kill -USR1 $(cat $RUN/udhcpd.pid) 2>/dev/null
 	dumpleases -f $RUN/udhcpd.leases 2>/dev/null | awk 'NR>1{print tolower($1), $2, $3}' > $RUN/leases.txt
+	# stations from the driver (with signal); the MediaTek driver may not report them on the GO,
+	# so also take every reachable ARP neighbour on the GO interface
 	iw dev $GO station dump 2>/dev/null | awk '
-		/^Station/ {if (m) print m, s, t; m=$2; s=""; t=""}
+		/^Station/ {if (m) print m, (s==""?"-":s), (t==""?"-":t); m=$2; s=""; t=""}
 		/signal:/ && !/avg/ {s=$2}
 		/connected time:/ {t=$3}
-		END {if (m) print m, s, t}' | while read mac sig secs; do
-		ip=$(awk -v m="$mac" -v d="$GO" '$4==m && $6==d {print $1; exit}' /proc/net/arp)
+		END {if (m) print m, (s==""?"-":s), (t==""?"-":t)}' > $RUN/sta.txt
+	awk -v d="$GO" '$6==d && $3=="0x2" && $4!="00:00:00:00:00:00" {print tolower($4)}' /proc/net/arp | while read am; do
+		grep -q "^$am " $RUN/sta.txt || echo "$am - -" >> $RUN/sta.txt
+	done
+	while read mac sig secs; do
+		[ "$sig" = - ] && sig=""; [ "$secs" = - ] && secs=""
+		ip=$(awk -v m="$mac" -v d="$GO" 'tolower($4)==m && $6==d {print $1; exit}' /proc/net/arp)
 		host=$(awk -v m="$mac" '$1==m {print $3; exit}' $RUN/leases.txt)
 		[ -z "$ip" ] && ip=$(awk -v m="$mac" '$1==m {print $2; exit}' $RUN/leases.txt)
 		echo "client=$mac|$ip|$host|$sig|$secs"
+	done < $RUN/sta.txt
+}
+
+do_watchdog() {
+	echo $$ > $RUN/watchdog.pid
+	while [ "$(getstate)" = running ]; do
+		sleep 30
+		[ "$(getstate)" = running ] || break
+		[ -f $EXT/repeater.conf ] && . $EXT/repeater.conf   # pick up changes made while running
+		reason=
+		bat=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
+		chg=$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)
+		if [ "${MINBATT:-0}" -gt 0 ] && [ -n "$bat" ] && [ "$bat" -lt "$MINBATT" ] && [ "$chg" != 1 ]; then
+			reason="Battery below $MINBATT%"
+		fi
+		if [ -z "$reason" ] && [ "${AUTOSTOP:-0}" -gt 0 ]; then
+			since=$(cat $RUN/since 2>/dev/null)
+			[ -n "$since" ] && [ $(( $(date +%s) - since )) -ge $((AUTOSTOP * 60)) ] && reason="Auto-stop timer ($AUTOSTOP min)"
+		fi
+		if [ -n "$reason" ]; then
+			log "watchdog: $reason"
+			STOP_REASON="$reason" REPEATER_QUIET=1 setsid nohup sh $EXT/bin/repeater.sh stop >/dev/null 2>&1 &
+			break
+		fi
 	done
+	rm -f $RUN/watchdog.pid
 }
 
 cmd=$1; [ $# -gt 0 ] && shift
@@ -273,6 +317,7 @@ start)  lock; [ "$(getstate)" = running ] && { echo "already running"; exit 0; }
 stop)   lock; do_stop ;;
 band)   lock; do_band "$1" ;;
 status) do_status ;;
+watchdog) do_watchdog ;;
 test)   lock
         SECS=${2:-300}
         if do_start "$1"; then
