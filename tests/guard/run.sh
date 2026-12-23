@@ -7,5 +7,6 @@ export FAKE_IPT=$D/fake_iptables.sh FAKE_IPT_DIR=$T/ipt TESTS=$D
 ORIG_DIR=${ORIG_DIR:-$D/orig}; export ORIG_DIR   # orig/bin/repeater.sh = the script before the guard
 for t in dns_test dns_main_test server_test; do TMP=$T/$t $LUA $D/$t.lua || rc=1; done
 sh $D/repeater_test.sh $T/rep || rc=1
+sh $D/devices_test.sh $T/dev || rc=1
 if [ -n "$NETNS" ]; then sudo -E sh $D/netns_test.sh $T/ns || rc=1; fi
 rm -rf $T; [ $rc = 0 ] && echo ALL OK || echo SOME FAILED; exit $rc

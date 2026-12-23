@@ -1,8 +1,8 @@
 # kindle-repeater
 
-Turn a jailbroken **Kindle (11th gen, 2024)** into a **crossband Wi-Fi repeater**: it joins your router on 5 GHz and shares it as a 2.4 GHz hotspot (or the other way round).
+Turn a jailbroken **Kindle (11th gen, 2022)** into a **crossband Wi-Fi repeater**: it joins your router on 5 GHz and shares it as a 2.4 GHz hotspot (or the other way round).
 
-Tested on firmware 5.17.1.0.3 with KOReader and KUAL. Other models and firmware are untested.
+Tested on the 2022 Kindle (firmware 5.17.1.0.3) with KOReader and KUAL. Other models have a **device profile** (`extensions/repeater/devices/`, see below) but are untested; the Paperwhite 2024 has one with the same values.
 
 ## What it can do
 
@@ -37,6 +37,7 @@ Nothing is permanent: a reboot undoes the supplicant swap.
 |---|---|
 | `extensions/repeater/bin/repeater.sh` | Backend: `start`, `stop`, `band`, `status`, `guard` |
 | `extensions/repeater/web/dns.lua` | DNS forwarder: ad filter and the guard's name decisions |
+| `extensions/repeater/devices/` | One profile per Kindle model (interface names, driver node, wpa_supplicant path); [devices/README.md](extensions/repeater/devices/README.md) |
 | `extensions/repeater/repeater.conf` | Hotspot SSID (must start with `DIRECT-`), password, band |
 | `extensions/repeater/menu.json` | KUAL menu |
 | `extensions/repeater/web/` | Status page for phones, served at `http://192.168.49.1` by KOReader's LuaJIT |
@@ -63,6 +64,10 @@ Nothing is permanent: a reboot undoes the supplicant swap.
 Verified end to end: upstream on 5 GHz (5220 MHz), hotspot on 2.4 GHz ch 6, a phone joined and routed traffic. **Untested:** 5 GHz hotspot, applying a name/password change while running.
 
 **Guard:** tests pass in a Linux VM (fake sockets and iptables, plus real iptables in network namespaces). On a Kindle it has been installed, started in `watch` and `approve`, it recorded the names a second Kindle asked for and set up the firewall chains (all forwarded traffic from the guarded device dropped until a name is allowed). Not yet confirmed on a device: a live block of a name while a device keeps asking.
+
+## Other Kindle models
+
+What differs between models is in `extensions/repeater/devices/<model>.conf`; the script picks the profile by the battery chip and screen size and falls back to `generic.conf`. On a model that is not listed, run **KUAL ▸ Repeater ▸ Check this Kindle** (or `sh repeater.sh check` over SSH): it only reads, writes `repeater-check.txt` with no network names or serial numbers, and says which of the things the repeater needs (Wi-Fi driver node, P2P support, system wpa_supplicant, tools) are missing. Add a profile as described in [devices/README.md](extensions/repeater/devices/README.md) and report how it went. A Kindle whose Wi-Fi chip is not a MediaTek one (other driver, other way to create the P2P interface) needs more than a profile.
 
 ## Caveats
 

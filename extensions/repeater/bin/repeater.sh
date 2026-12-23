@@ -28,12 +28,37 @@ AUTOSTOP=0   # minutes until the repeater switches itself off (0 = never)
 MINBATT=15   # stop below this battery % unless charging (0 = never)
 ADBLOCK=0    # 1 = block ads and trackers for devices on the hotspot (DNS filter)
 GUARD=off    # off | watch | approve: names/connections of guarded devices (guarded.txt) must be approved
+# What differs between Kindle models lives in devices/<model>.conf (shell "KEY=value" lines, see devices/README.md): the
+# interface names, how the driver is told to make the P2P interface, where the system's wpa_supplicant is. A model is picked
+# by its fingerprint (battery chip + screen size); an unknown one gets devices/generic.conf. These are the values of the
+# first tested model, so a copy without a devices folder behaves as before.
+DEVICE_NAME=unknown STATUS=untested
+WIFI_NODE=/dev/wmtWifi WIFI_P2P_MODE=P P2P_SETTLE=3
+WPA_BIN=/usr/bin/wpa_supplicant WPA_CONF=/etc/wpa_supplicant.conf WIFI_SVC=wifis
+WPA_LD=ld-musl-armhf.so.1 WAKE_LOCK=1
+fingerprint() {   # "battery-chip panel" of this Kindle, e.g. "bd71827_bat 1072x1448"
+	b=$(ls /sys/class/power_supply 2>/dev/null | grep -i bat | head -n 1)
+	p=$(sed -n 's/^U:\([0-9x]*\)p.*/\1/p' /sys/class/graphics/fb0/modes 2>/dev/null | head -n 1)
+	echo "${b:-?} ${p:-?}"
+}
+pick_device() {   # the profile whose match_battery and match_panel both fit; generic.conf otherwise
+	[ -d $EXT/devices ] || return 0
+	fp=$(fingerprint); fb=${fp% *}; fpn=${fp#* }
+	for f in $EXT/devices/*.conf; do
+		[ -f "$f" ] || continue
+		case "$f" in */generic.conf) continue;; esac
+		mb=$(sed -n 's/^#match_battery=//p' "$f" | head -n 1); mp=$(sed -n 's/^#match_panel=//p' "$f" | head -n 1)
+		[ -n "$mb" ] && [ -n "$mp" ] && [ "$mb" = "$fb" ] && [ "$mp" = "$fpn" ] && { echo "$f"; return 0; }
+	done
+	[ -f $EXT/devices/generic.conf ] && echo $EXT/devices/generic.conf
+}
+PROFILE=$(pick_device); [ -n "$PROFILE" ] && . "$PROFILE"
 [ -f $EXT/repeater.conf ] && . $EXT/repeater.conf
 mkdir -p $RUN
 
 log() { echo "$(date '+%H:%M:%S') $*" >> $LOG; }
 say() { [ "$REPEATER_QUIET" = 1 ] || eips 0 "$1" "$(printf '%-48s' "$2")" >/dev/null 2>&1; }
-wpa() { $RUN/wpa/lib/ld-musl-armhf.so.1 --library-path $RUN/wpa/lib $RUN/wpa/wpa_cli -p $CTRL "$@"; }
+wpa() { $RUN/wpa/lib/$WPA_LD --library-path $RUN/wpa/lib $RUN/wpa/wpa_cli -p $CTRL "$@"; }
 setstate() { echo "$1" > $RUN/state; [ -n "$2" ] && echo "$2" > $RUN/error || rm -f $RUN/error; log "state=$1 $2"; }
 getstate() { cat $RUN/state 2>/dev/null || echo off; }
 
@@ -50,7 +75,7 @@ lock() {
 	trap 'rm -rf $RUN/lock' EXIT
 }
 
-restart_wifis() { initctl restart wifis >> $LOG 2>&1 || { stop wifis; start wifis; } >> $LOG 2>&1; }
+restart_wifis() { initctl restart $WIFI_SVC >> $LOG 2>&1 || { stop $WIFI_SVC; start $WIFI_SVC; } >> $LOG 2>&1; }
 
 wait_upstream() {
 	i=0
@@ -77,7 +102,7 @@ go_if() { iw dev | awk '/Interface/{i=$2} /type P2P-GO/{print i; exit}'; }
 
 write_configs() {
 	GID=$(stat -c %g $CTRL 2>/dev/null || echo 150)
-	sed '/^ctrl_interface=/d' /etc/wpa_supplicant.conf > $RUN/wpa.conf
+	sed '/^ctrl_interface=/d' $WPA_CONF > $RUN/wpa.conf
 	cat >> $RUN/wpa.conf <<-EOF
 	ctrl_interface=DIR=$CTRL GROUP=$GID
 	p2p_disabled=1
@@ -100,7 +125,7 @@ write_configs() {
 	fi
 	cat > $RUN/wpa_supplicant <<-EOF
 	#!/bin/sh
-	exec $RUN/wpa/lib/ld-musl-armhf.so.1 --library-path $RUN/wpa/lib $RUN/wpa/wpa_supplicant \\
+	exec $RUN/wpa/lib/$WPA_LD --library-path $RUN/wpa/lib $RUN/wpa/wpa_supplicant \\
 	  -t -c $RUN/wpa.conf -i $UP -D nl80211 \\
 	  -N -c $RUN/p2p.conf -i $P2PIF -D nl80211 >> $RUN/wpa_supplicant.log 2>&1
 	EOF
@@ -310,19 +335,20 @@ do_start() {
 	# run from tmpfs so USB mass storage can't pull the binaries away
 	rm -rf $RUN/wpa && cp -r $EXT/wpa $RUN/wpa && chmod -R 755 $RUN/wpa
 
+	log "device: $DEVICE_NAME ($STATUS) profile=${PROFILE:-none} fingerprint=$(fingerprint)"
 	# MTK gen4m: 'P' = STA+P2P concurrent mode -> driver creates p2p0 next to wlan0
-	[ -d /sys/class/net/$P2PIF ] || { echo P > /dev/wmtWifi; sleep 3; }
+	[ -d /sys/class/net/$P2PIF ] || { echo $WIFI_P2P_MODE > $WIFI_NODE; sleep $P2P_SETTLE; }
 	[ -d /sys/class/net/$P2PIF ] || { setstate failed "driver did not create $P2PIF"; return 1; }
 
 	write_configs
 	say 30 "Repeater: swapping wpa_supplicant..."
-	grep -q ' /usr/bin/wpa_supplicant ' /proc/mounts || mount --bind $RUN/wpa_supplicant /usr/bin/wpa_supplicant
+	grep -q " $WPA_BIN " /proc/mounts || mount --bind $RUN/wpa_supplicant $WPA_BIN
 	restart_wifis
 
 	say 31 "Repeater: waiting for upstream Wi-Fi..."
 	wait_upstream || { setstate failed "upstream Wi-Fi did not reconnect"; return 1; }
 	lipc-set-prop com.lab126.powerd preventScreenSaver 1
-	echo repeater > /sys/power/wake_lock 2>/dev/null   # no deep sleep while the repeater runs
+	[ "$WAKE_LOCK" = 1 ] && echo repeater > /sys/power/wake_lock 2>/dev/null   # no deep sleep while the repeater runs
 	iw dev $UP set power_save off >> $LOG 2>&1
 
 	F=$(pick_freq "${1:-$FREQ}")
@@ -353,8 +379,8 @@ do_stop() {
 	iptables -t nat -D POSTROUTING -s $NET.0/24 -o $UP -j MASQUERADE 2>/dev/null
 	echo 0 > /proc/sys/net/ipv4/ip_forward
 	cp $RUN/wpa_supplicant.log /mnt/us/repeater-wpa.log 2>/dev/null
-	if grep -q ' /usr/bin/wpa_supplicant ' /proc/mounts; then
-		umount /usr/bin/wpa_supplicant
+	if grep -q " $WPA_BIN " /proc/mounts; then
+		umount $WPA_BIN
 		restart_wifis
 	fi
 	lipc-set-prop com.lab126.powerd preventScreenSaver 0
@@ -488,6 +514,26 @@ do_watchdog() {
 	rm -f $RUN/watchdog.pid
 }
 
+# read-only look at this Kindle: which profile fits and whether what the repeater needs is there. Prints no network names,
+# addresses or serial numbers, so the output can be pasted into an issue.
+do_check() {
+	echo "profile:      ${PROFILE:-none} ($DEVICE_NAME, $STATUS)"
+	echo "fingerprint:  $(fingerprint)"
+	echo "firmware:     $(sed -n 's/^Kindle //p' /etc/version.txt 2>/dev/null | head -n 1)"
+	echo "kernel:       $(uname -r) $(uname -m)"
+	echo "interfaces:   $(ls /sys/class/net | tr '\n' ' ')"
+	[ -e $WIFI_NODE ] && echo "driver node:  $WIFI_NODE present" || echo "driver node:  $WIFI_NODE MISSING (the profile's WIFI_NODE is wrong for this model)"
+	[ -d /sys/class/net/$UP ] && echo "upstream:     $UP present" || echo "upstream:     $UP MISSING"
+	[ -d /sys/class/net/$P2PIF ] && echo "p2p:          $P2PIF already present" || echo "p2p:          $P2PIF absent (it appears after: echo $WIFI_P2P_MODE > $WIFI_NODE)"
+	[ -f $WPA_BIN ] && echo "system wpa:   $WPA_BIN present" || echo "system wpa:   $WPA_BIN MISSING"
+	[ -f $WPA_CONF ] && echo "wpa conf:     $WPA_CONF present" || echo "wpa conf:     $WPA_CONF MISSING"
+	[ -f $EXT/wpa/lib/$WPA_LD ] && echo "bundled wpa:  $WPA_LD present" || echo "bundled wpa:  $WPA_LD MISSING"
+	echo "armv7 libc:   $(ls /lib/ld-linux-armhf.so.3 >/dev/null 2>&1 && echo hard-float || echo not-hard-float)"
+	for t in iw iptables udhcpd initctl lipc-set-prop; do command -v $t >/dev/null 2>&1 && echo "tool $t: ok" || echo "tool $t: MISSING"; done
+	iw phy 2>/dev/null | grep -q 'P2P-GO' && echo "P2P-GO:       supported by the driver" || echo "P2P-GO:       not listed by iw (the driver may not allow a hotspot)"
+	echo "free in /tmp: $(df -k /tmp 2>/dev/null | awk 'NR==2{print $4}') kB"
+}
+
 cmd=$1; [ $# -gt 0 ] && shift
 case "$cmd" in
 start)  lock; [ "$(getstate)" = running ] && { echo "already running"; exit 0; }
@@ -495,6 +541,7 @@ start)  lock; [ "$(getstate)" = running ] && { echo "already running"; exit 0; }
 stop)   lock; do_stop ;;
 band)   lock; do_band "$1" ;;
 status) do_status ;;
+check)  do_check ;;
 watchdog) do_watchdog ;;
 filter) # filter on|off : switch the ad/tracker filter, also while running
         case "$1" in on) v=1;; off) v=0;; *) echo "usage: filter on|off"; exit 1;; esac
@@ -513,5 +560,5 @@ test)   lock
             while [ $t -lt $SECS ]; do sleep 30; t=$((t + 30)); do_status | grep -E '^(up_|client)' | tr '\n' ' ' >> $LOG; echo >> $LOG; done
         fi
         do_stop ;;
-*) echo "usage: $0 start [freq|auto] | stop | band <freq|auto> | status | test [freq] [secs] | guard off|watch|approve|add <mac>|del <mac>" ;;
+*) echo "usage: $0 start [freq|auto] | stop | check | band <freq|auto> | status | test [freq] [secs] | guard off|watch|approve|add <mac>|del <mac>" ;;
 esac

@@ -59,8 +59,17 @@
      "internal": "guard off, see screen"
     },
     {
+     "name": "Check this Kindle (writes repeater-check.txt)",
+     "priority": 7,
+     "action": "/bin/sh",
+     "params": "-c \"sh /mnt/us/extensions/repeater/bin/repeater.sh check > /mnt/us/repeater-check.txt 2>&1\"",
+     "exitmenu": false,
+     "refresh": false,
+     "internal": "read-only check, result in repeater-check.txt"
+    },
+    {
      "name": "Diagnostics",
-     "priority": 9,
+     "priority": 8,
      "items": [
       {
        "name": "Test 2.4 GHz hotspot (5 min, auto-stop)",
