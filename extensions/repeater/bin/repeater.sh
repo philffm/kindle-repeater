@@ -8,6 +8,9 @@
 #   repeater.sh band <freq|auto>    move the hotspot without touching upstream
 #   repeater.sh status              key=value lines (used by KOReader plugin + web)
 #   repeater.sh test [freq] [secs]  start, log every 30 s, stop
+#   repeater.sh guard off|watch|approve   guard mode, also while running (see README-guard.md)
+#   repeater.sh guard add|del <mac>       mark / unmark a device as guarded
+#   repeater.sh guard                     show mode and guarded devices
 #
 # Env: REPEATER_QUIET=1 -> never draw on the screen with eips (KOReader is showing).
 # Everything is temporary: the wpa_supplicant swap is a bind mount, gone on reboot.
@@ -24,6 +27,7 @@ SSID= PASS= FREQ=auto
 AUTOSTOP=0   # minutes until the repeater switches itself off (0 = never)
 MINBATT=15   # stop below this battery % unless charging (0 = never)
 ADBLOCK=0    # 1 = block ads and trackers for devices on the hotspot (DNS filter)
+GUARD=off    # off | watch | approve: names/connections of guarded devices (guarded.txt) must be approved
 [ -f $EXT/repeater.conf ] && . $EXT/repeater.conf
 mkdir -p $RUN
 
@@ -109,7 +113,8 @@ dns_up() {
 	[ -x $KO/luajit ] && [ -f $EXT/web/dns.lua ] || return 0
 	[ -f $RUN/dns.pid ] && [ -d /proc/$(cat $RUN/dns.pid) ] && return 0
 	if [ "$ADBLOCK" = 1 ]; then touch $RUN/dns.block; else rm -f $RUN/dns.block; fi
-	(cd $KO && setsid nohup ./luajit $EXT/web/dns.lua $NET.1 $EXT/blocklist.txt $RUN/dns.block $RUN/dns.stats >> $RUN/dns.log 2>&1 & echo $! > $RUN/dns.pid)
+	gi=$(cat $RUN/go_if 2>/dev/null)
+	(cd $KO && setsid nohup ./luajit $EXT/web/dns.lua $NET.1 $EXT/blocklist.txt $RUN/dns.block $RUN/dns.stats $EXT $RUN "$gi" iptables >> $RUN/dns.log 2>&1 & echo $! > $RUN/dns.pid)
 	GO=$(cat $RUN/go_if 2>/dev/null)
 	# devices with their own DNS server (8.8.8.8 ...) go through the filter too
 	iptables -t nat -C PREROUTING -i $GO -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null ||
@@ -119,6 +124,118 @@ dns_down() {
 	GO=$(cat $RUN/go_if 2>/dev/null); [ -z "$GO" ] && GO=$(go_if)
 	[ -f $RUN/dns.pid ] && kill $(cat $RUN/dns.pid) 2>/dev/null; rm -f $RUN/dns.pid $RUN/dns.block $RUN/dns.stats
 	[ -n "$GO" ] && iptables -t nat -D PREROUTING -i $GO -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null
+}
+
+# ---- guard -------------------------------------------------------------------------------------
+# Chains (only while GUARD=approve and the hotspot runs), all of them made and removed here:
+#   FORWARD 1: -i $GO -o $UP -j REPGUARD
+#   REPGUARD   RETURN for every device that is not guarded (dns.lua adds them), then -j REPGUARDG
+#   REPGUARDG  drop tcp 53 / 853, ACCEPT -d <IPs of approved names> (dns.lua), DROP
+# dns.lua reads $RUN/guard.mode ("<mode> <generation>") once a second. A mode change never
+# restarts the hotspot, wpa_supplicant or dns.lua. Nothing in here may make a start fail.
+guard_mode_file() { echo "$GUARD $(date +%s).$$" > $RUN/guard.mode; }
+
+guard_chain_down() {
+	[ -f $RUN/guard.chain ] || return 0
+	gg=$(cat $RUN/go_if 2>/dev/null); [ -z "$gg" ] && gg=$(go_if)
+	[ -n "$gg" ] && while iptables -D FORWARD -i $gg -o $UP -j REPGUARD 2>/dev/null; do :; done
+	for n in 1 2 3; do
+		iptables -F REPGUARD 2>/dev/null; iptables -F REPGUARDG 2>/dev/null
+		iptables -X REPGUARD 2>/dev/null; iptables -X REPGUARDG 2>/dev/null
+		if ! iptables -S REPGUARD >/dev/null 2>&1 && ! iptables -S REPGUARDG >/dev/null 2>&1; then rm -f $RUN/guard.chain; return 0; fi
+		sleep 1   # dns.lua may have added a rule just now
+	done
+	log "guard: could not remove chain REPGUARD"
+	return 1
+}
+
+guard_chain_up() {
+	gg=$(cat $RUN/go_if 2>/dev/null)
+	[ -n "$gg" ] || { log "guard: no hotspot interface"; return 1; }
+	guard_chain_down
+	touch $RUN/guard.chain
+	if iptables -N REPGUARDG && iptables -A REPGUARDG -p tcp --dport 53 -j DROP &&
+		iptables -A REPGUARDG -p tcp --dport 853 -j DROP && iptables -A REPGUARDG -j DROP &&
+		iptables -N REPGUARD && iptables -A REPGUARD -j REPGUARDG &&
+		iptables -I FORWARD 1 -i $gg -o $UP -j REPGUARD; then
+		return 0
+	fi
+	log "guard: iptables failed, IP rules removed (DNS guard still works)"
+	guard_chain_down
+	return 1
+}
+
+# put the running hotspot in line with $GUARD (no restart of anything)
+guard_apply_now() {
+	case "$GUARD" in off|watch|approve) ;; *) log "guard: bad GUARD value, using off"; GUARD=off ;; esac
+	if [ "$GUARD" = approve ]; then
+		guard_chain_up
+		guard_mode_file
+	else
+		guard_mode_file
+		guard_chain_down
+	fi
+}
+
+guard_apply() { [ "$(getstate)" = running ] && guard_apply_now; return 0; }
+
+# called at the end of group_up (also after a band change); the state is still "starting" then. Never fails.
+guard_up() {
+	# GUARD=off and no guard state yet: do nothing at all
+	[ "$GUARD" = off ] && [ ! -f $RUN/guard.mode ] && [ ! -f $RUN/guard.chain ] && return 0
+	guard_apply_now || :
+	return 0
+}
+
+guard_files_rm() {
+	rm -f $RUN/guard.mode $RUN/guard.cmd $RUN/guard.cmd.work $RUN/guard.pending $RUN/guard.info \
+		$RUN/guard.pending.tmp $RUN/guard.info.tmp $RUN/allow.session $RUN/deny.session \
+		$RUN/allow.session.tmp $RUN/deny.session.tmp
+}
+
+guard_mac() {
+	m=$(echo "$1" | tr 'A-F' 'a-f')
+	case "$m" in
+	[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) echo "$m" ;;
+	*) return 1 ;;
+	esac
+}
+
+# lines of guarded.txt without comments, one MAC each
+guard_list() { awk '{sub(/#.*/,""); gsub(/[ \t\r]/,""); if ($0 != "") print tolower($0)}' $EXT/guarded.txt 2>/dev/null; }
+
+do_guard() {
+	case "$1" in
+	off|watch|approve)
+		lock
+		set_conf GUARD "$1"; GUARD=$1
+		guard_apply
+		say 37 "Guard: $1"
+		echo "guard=$GUARD" ;;
+	add|del)
+		mac=$(guard_mac "$2") || { echo "bad mac"; return 1; }
+		if [ "$1" = add ]; then
+			guard_list | grep -qx "$mac" && return 0
+			[ "$(guard_list | wc -l)" -ge 64 ] && { echo "too many devices"; return 1; }
+			echo "$mac" >> $EXT/guarded.txt
+		else
+			guard_list | grep -qx "$mac" || return 0
+			awk -v m="$mac" '{x=$0; sub(/#.*/,"",x); gsub(/[ \t\r]/,"",x); if (tolower(x) != m) print}' $EXT/guarded.txt > $EXT/guarded.txt.tmp &&
+				mv $EXT/guarded.txt.tmp $EXT/guarded.txt
+		fi ;;
+	status|"")
+		echo "guard=$GUARD"
+		guard_list | sed 's/^/guarded=/' ;;
+	*) echo "usage: guard off|watch|approve | add <mac> | del <mac>"; return 1 ;;
+	esac
+}
+
+guard_status() {
+	[ "$GUARD" = off ] && return 0
+	echo "guard=$GUARD"
+	echo "guard_devices=$(guard_list | wc -l)"
+	[ -f $RUN/guard.pending ] && echo "guard_pending=$(wc -l < $RUN/guard.pending)"
+	return 0
 }
 
 group_up() {
@@ -165,6 +282,7 @@ group_up() {
 	if [ -x $KO/luajit ] && [ -f $EXT/web/server.lua ]; then
 		(cd $KO && setsid nohup ./luajit $EXT/web/server.lua $NET.1 80 >> $RUN/web.log 2>&1 & echo $! > $RUN/web.pid)
 	fi
+	guard_up   # last: its jump must sit above the ACCEPT rules inserted above
 	return 0
 }
 
@@ -172,6 +290,7 @@ group_down() {
 	GO=$(cat $RUN/go_if 2>/dev/null); [ -z "$GO" ] && GO=$(go_if)
 	[ -f $RUN/web.pid ] && kill $(cat $RUN/web.pid) 2>/dev/null; rm -f $RUN/web.pid
 	dns_down
+	guard_chain_down
 	[ -f $RUN/udhcpd.pid ] && kill $(cat $RUN/udhcpd.pid) 2>/dev/null; rm -f $RUN/udhcpd.pid
 	if [ -n "$GO" ]; then
 		iptables -D INPUT -i $GO -j ACCEPT 2>/dev/null
@@ -219,6 +338,7 @@ do_start() {
 	say 33 "SSID: $S"
 	say 34 "PASS: $P"
 	say 35 "Hotspot $F MHz <- upstream $(upfreq) MHz"
+	[ "$GUARD" = off ] || say 37 "Guard: $GUARD"
 	return 0
 }
 
@@ -229,6 +349,7 @@ do_stop() {
 	if [ -n "$STOP_REASON" ]; then echo "$STOP_REASON" > $RUN/last_stop; else rm -f $RUN/last_stop; fi
 	log "===== stop ====="
 	group_down
+	guard_files_rm
 	iptables -t nat -D POSTROUTING -s $NET.0/24 -o $UP -j MASQUERADE 2>/dev/null
 	echo 0 > /proc/sys/net/ipv4/ip_forward
 	cp $RUN/wpa_supplicant.log /mnt/us/repeater-wpa.log 2>/dev/null
@@ -241,6 +362,7 @@ do_stop() {
 	rm -f $RUN/since
 	if [ -n "$failed" ]; then setstate failed "$failed"; else setstate off; fi
 	say 36 "Repeater: stopped, stock Wi-Fi restored."
+	[ "$GUARD" = off ] || say 37 ""
 }
 
 do_band() {
@@ -281,7 +403,7 @@ do_status() {
 	echo "battery=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)"
 	echo "charging=$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)"
 	GO=$(cat $RUN/go_if 2>/dev/null)
-	[ "$st" = running ] && [ -n "$GO" ] || return 0
+	[ "$st" = running ] && [ -n "$GO" ] || { guard_status; return 0; }
 	echo "go_if=$GO"
 	echo "go_ssid=$(iw dev $GO info | sed -n 's/^[ \t]*ssid //p')"
 	echo "go_freq=$(wpa -i $P2PIF status 2>/dev/null | sed -n 's/^freq=//p')"
@@ -308,6 +430,7 @@ do_status() {
 		[ -z "$ip" ] && ip=$(awk -v m="$mac" '$1==m {print $2; exit}' $RUN/leases.txt)
 		echo "client=$mac|$ip|$host|$sig|$secs"
 	done < $RUN/sta.txt
+	guard_status
 }
 
 # one line per check in /mnt/us/repeater-health.log (survives a freeze + watchdog reboot)
@@ -329,7 +452,7 @@ keepalive() {
 	else
 		miss=0
 	fi
-	if [ -f $RUN/dns.pid ] && [ ! -d /proc/$(cat $RUN/dns.pid) ]; then log "watchdog: dns forwarder died, restarting"; rm -f $RUN/dns.pid; dns_up; fi
+	if [ -f $RUN/dns.pid ] && [ ! -d /proc/$(cat $RUN/dns.pid) ]; then log "watchdog: dns forwarder died, restarting"; rm -f $RUN/dns.pid; dns_up; [ "$GUARD" = off ] || guard_apply; fi
 }
 
 # set_conf KEY VALUE: change or add one line of repeater.conf (password and name stay untouched)
@@ -377,10 +500,12 @@ filter) # filter on|off : switch the ad/tracker filter, also while running
         case "$1" in on) v=1;; off) v=0;; *) echo "usage: filter on|off"; exit 1;; esac
         set_conf ADBLOCK $v
         if [ $v = 1 ]; then touch $RUN/dns.block; else rm -f $RUN/dns.block; fi ;;
-set)    # set AUTOSTOP|MINBATT <number>
+set)    # set AUTOSTOP|MINBATT <number>, set GUARD off|watch|approve
+        [ "$1" = GUARD ] && { do_guard "$2"; exit $?; }
         case "$1" in AUTOSTOP|MINBATT) ;; *) echo "bad key"; exit 1;; esac
         case "$2" in ''|*[!0-9]*) echo "bad value"; exit 1;; esac
         set_conf "$1" "$2" ;;
+guard)  do_guard "$1" "$2" ;;
 test)   lock
         SECS=${2:-300}
         if do_start "$1"; then
@@ -388,5 +513,5 @@ test)   lock
             while [ $t -lt $SECS ]; do sleep 30; t=$((t + 30)); do_status | grep -E '^(up_|client)' | tr '\n' ' ' >> $LOG; echo >> $LOG; done
         fi
         do_stop ;;
-*) echo "usage: $0 start [freq|auto] | stop | band <freq|auto> | status | test [freq] [secs]" ;;
+*) echo "usage: $0 start [freq|auto] | stop | band <freq|auto> | status | test [freq] [secs] | guard off|watch|approve|add <mac>|del <mac>" ;;
 esac

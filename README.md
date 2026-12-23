@@ -4,6 +4,14 @@ Turn a jailbroken **Kindle (11th gen, 2024)** into a **crossband Wi-Fi repeater*
 
 Tested on firmware 5.17.1.0.3 with KOReader and KUAL. Other models and firmware are untested.
 
+## What it can do
+
+- **Crossband repeater:** join the router on one band, share a hotspot on the other (or pick the band yourself).
+- **Control from the Kindle or a phone:** KOReader screen, KUAL menu, and a status page at `http://192.168.49.1` (live throughput, devices, band, stop).
+- **Ad and tracker filter** for hotspot devices (`ADBLOCK=1`, DNS level).
+- **Auto-stop** after N minutes and **battery guard** below N % (`AUTOSTOP`, `MINBATT`).
+- **Guard:** decide per device which internet names it may reach, for example to set up a new Kindle without letting it download a firmware update. Modes `off`, `watch`, `approve`; see [docs/GUARD.md](docs/GUARD.md).
+
 ## Screenshots
 
 | KOReader, running | KOReader, off | Phone page |
@@ -27,13 +35,15 @@ Nothing is permanent: a reboot undoes the supplicant swap.
 
 | Path | What |
 |---|---|
-| `extensions/repeater/bin/repeater.sh` | Backend: `start`, `stop`, `band`, `status` |
+| `extensions/repeater/bin/repeater.sh` | Backend: `start`, `stop`, `band`, `status`, `guard` |
+| `extensions/repeater/web/dns.lua` | DNS forwarder: ad filter and the guard's name decisions |
 | `extensions/repeater/repeater.conf` | Hotspot SSID (must start with `DIRECT-`), password, band |
 | `extensions/repeater/menu.json` | KUAL menu |
 | `extensions/repeater/web/` | Status page for phones, served at `http://192.168.49.1` by KOReader's LuaJIT |
 | `extensions/repeater/wpa/` | Alpine wpa_supplicant + libs (see `SOURCE.txt`) |
 | `koreader/repeater.koplugin/` | KOReader screen: Settings → Network → Wi-Fi repeater |
 | `extensions/repeater/bin/probe*.sh` | Read-only probes used to explore the device |
+| `tests/guard/` | Guard tests (`sh tests/guard/run.sh`; `NETNS=1` adds the real-kernel firewall test) |
 | `tools/screenshots/` | Script and fake backend that render the README screenshots |
 
 ## Install
@@ -50,7 +60,9 @@ Nothing is permanent: a reboot undoes the supplicant swap.
 
 ## Status
 
-Verified end to end: upstream on 5 GHz (5220 MHz), hotspot on 2.4 GHz ch 6, a phone joined and routed traffic. **Untested:** 5 GHz hotspot, applying a name/password change while running, auto-stop timer (not built).
+Verified end to end: upstream on 5 GHz (5220 MHz), hotspot on 2.4 GHz ch 6, a phone joined and routed traffic. **Untested:** 5 GHz hotspot, applying a name/password change while running.
+
+**Guard:** tests pass in a Linux VM (fake sockets and iptables, plus real iptables in network namespaces). On a Kindle it has been installed, started in `watch` and `approve`, it recorded the names a second Kindle asked for and set up the firewall chains (all forwarded traffic from the guarded device dropped until a name is allowed). Not yet confirmed on a device: a live block of a name while a device keeps asking.
 
 ## Caveats
 

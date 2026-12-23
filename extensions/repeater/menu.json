@@ -32,6 +32,33 @@
      "internal": "status stopping"
     },
     {
+     "name": "Guard: approve new devices",
+     "priority": 4,
+     "action": "/bin/sh",
+     "params": "-c \"setsid nohup sh /mnt/us/extensions/repeater/bin/repeater.sh guard approve >/dev/null 2>&1 &\"",
+     "exitmenu": true,
+     "refresh": false,
+     "internal": "guard approve, see screen"
+    },
+    {
+     "name": "Guard: watch only",
+     "priority": 5,
+     "action": "/bin/sh",
+     "params": "-c \"setsid nohup sh /mnt/us/extensions/repeater/bin/repeater.sh guard watch >/dev/null 2>&1 &\"",
+     "exitmenu": true,
+     "refresh": false,
+     "internal": "guard watch, see screen"
+    },
+    {
+     "name": "Guard: off",
+     "priority": 6,
+     "action": "/bin/sh",
+     "params": "-c \"setsid nohup sh /mnt/us/extensions/repeater/bin/repeater.sh guard off >/dev/null 2>&1 &\"",
+     "exitmenu": true,
+     "refresh": false,
+     "internal": "guard off, see screen"
+    },
+    {
      "name": "Diagnostics",
      "priority": 9,
      "items": [

@@ -51,6 +51,29 @@ h1{margin:0;font-size:28px;font-weight:800}
 .stop{min-height:56px;border-radius:14px;font:inherit;font-size:18px;font-weight:800;border:3px solid #000;background:#fff;color:#000;cursor:pointer}
 .foot{font-size:12px;color:#444;text-align:center}
 .err{background:#fff;border:2px dashed #000;border-radius:12px;padding:12px 14px;font-size:14px}
+details.guard>summary{list-style:none;cursor:pointer;min-height:56px;padding:8px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+details.guard>summary::-webkit-details-marker{display:none}
+details.guard>summary .chev{flex:none;width:12px;height:12px;border-right:3px solid #000;border-bottom:3px solid #000;transform:rotate(45deg);margin:0 4px 4px 0}
+details.guard[open]>summary .chev{transform:rotate(-135deg);margin:4px 4px 0 0}
+.badge{font-size:13px;font-weight:700;border:2px solid #000;border-radius:999px;padding:2px 10px;white-space:nowrap}
+.badge.on{background:#000;color:#fff}
+.gbody{padding:0 14px 14px;display:flex;flex-direction:column;gap:12px}
+.sub{font-size:12px;font-weight:600;letter-spacing:.08em;color:#444;padding-top:4px}
+.grow2{display:flex;flex-direction:column}
+.gitem{display:flex;flex-direction:column;gap:8px;padding:10px 0;border-top:1px solid #bbb}
+.gitem .nm{font-weight:700;font-size:15px;overflow-wrap:anywhere}
+.gitem .meta{font-size:12px;color:#444;overflow-wrap:anywhere}
+.row2{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.row2>span:first-child{min-width:0;display:flex;flex-direction:column;gap:2px}
+.btns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.gb{min-height:44px;border:2px solid #000;border-radius:10px;background:#fff;color:#000;font:inherit;font-size:13px;font-weight:700;cursor:pointer;padding:4px 6px}
+.gb.fill{background:#000;color:#fff}
+.gb[aria-pressed=true]{background:#000;color:#fff}
+.gb:disabled{opacity:.4;cursor:default}
+.gb.wide{min-width:96px;flex:none}
+.tag{white-space:nowrap;display:inline-block;font-size:11px;font-weight:700;border:1.5px solid #000;border-radius:6px;padding:0 5px;margin-left:6px;vertical-align:middle}
+.gnote{font-size:13px;color:#444}
+.warn{border:2px dashed #000;border-radius:10px;padding:10px 12px;font-size:13px}
 </style>
 </head>
 <body>
@@ -117,6 +140,33 @@ h1{margin:0;font-size:28px;font-weight:800}
 <div class="note">Applies to a device after it reconnects. Apps that use encrypted DNS can bypass the filter.</div>
 </div>
 
+<details class="card guard" id="guard">
+<summary><span><span class="eyebrow">GUARD</span><br><span id="gSum" class="note">Off</span></span><span style="display:flex;align-items:center;gap:10px"><span class="badge" id="gBadge">Off</span><span class="chev"></span></span></summary>
+<div class="gbody">
+<div class="seg" role="group" aria-label="Guard mode" id="gMode">
+<button data-m="off" aria-pressed="false">Off</button>
+<button data-m="watch" aria-pressed="false">Watch</button>
+<button data-m="approve" aria-pressed="false">Approve</button>
+</div>
+<div class="gnote" id="gModeNote"></div>
+<div class="warn" id="gYou" hidden>This device is guarded, so it cannot change anything here. Use another phone.</div>
+
+<div class="sub">DEVICES</div>
+<div class="grow2" id="gDevs"><div class="empty">Loading…</div></div>
+
+<div class="sub" id="gPendTitle">WAITING FOR YOUR OK</div>
+<div class="gnote">Block names that contain firmware, update or ota: that is how a Kindle updates itself. Allowing a name also allows its subdomains.</div>
+<div class="grow2" id="gPend"></div>
+
+<div class="sub">ALLOWED NAMES</div>
+<div class="grow2" id="gAllow"></div>
+
+<div class="sub">BLOCKED NAMES</div>
+<div class="grow2" id="gDeny"></div>
+<div class="gnote" id="gStats"></div>
+</div>
+</details>
+
 <div class="grow"></div>
 <button class="stop" id="stop">Stop repeater</button>
 <div class="foot">Stopping disconnects this phone. Stock Kindle Wi-Fi returns.</div>
@@ -151,6 +201,7 @@ function render(s) {
   $('sig').textContent = s.up_signal ?? '—';
   const err = $('error'); err.hidden = !s.error; err.textContent = s.error || '';
 
+  gclients = s.clients || []; renderGuardSummary(s);
   const list = $('devices'); list.replaceChildren();
   if (!s.clients || !s.clients.length) {
     const d = document.createElement('div'); d.className = 'empty'; d.textContent = 'No devices connected'; list.append(d);
@@ -213,7 +264,117 @@ $('stop').addEventListener('click', async () => {
   $('state').textContent = 'Stopping… you will be disconnected';
 });
 
+// ---------------------------------------------------------------- guard
+const gd = $('guard');
+let gstate = null, gtimer = null, gclients = [], gheld = null;
+const ago = (now, t) => { const d = Math.max(0, now - t); return d < 60 ? 'just now' : d < 3600 ? Math.floor(d / 60) + ' min ago' : Math.floor(d / 3600) + ' h ago'; };
+const MODE_NOTE = {
+  off: 'Nothing is checked. Devices behave as before.',
+  watch: 'Guarded devices work as usual. Every name they ask for is listed below.',
+  approve: 'Guarded devices only get names you allow. Everything else is blocked, also by IP address.'
+};
+const MODE_LABEL = { off: 'Off', watch: 'Watch', approve: 'Approve' };
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function gbtn(label, cls, fn) { const b = el('button', 'gb ' + (cls || ''), label); b.addEventListener('click', fn); return b; }
+async function gpost(url) {
+  await fetch(url, { method: 'POST' }).catch(() => {});
+  guardPoll();
+}
+const nameAct = (act, d) => gpost('/api/guard/name?act=' + act + '&d=' + encodeURIComponent(d));
+
+function deviceLabel(mac, ip) {
+  const c = gclients.find(x => x.mac === mac);
+  if (c) return c.you ? 'this device' : (c.host && c.host !== '*' ? c.host : c.mac);
+  return mac || (ip ? 'unknown device ' + ip : 'unknown device');
+}
+
+function renderGuardSummary(s) {
+  const m = gheld || (gstate && gstate.mode) || s.guard || 'off';
+  $('gBadge').textContent = MODE_LABEL[m] || m;
+  $('gBadge').classList.toggle('on', m !== 'off');
+  const n = Number(s.guard_pending || 0);
+  $('gSum').textContent = m === 'off' ? 'Block updates, approve new devices'
+    : (n ? n + ' name' + (n > 1 ? 's' : '') + ' waiting' : 'Nothing waiting') + (s.guard_devices != null ? ' · ' + s.guard_devices + ' guarded' : '');
+}
+
+function renderGuard(g) {
+  gstate = g;
+  const mode = gheld || g.mode;
+  for (const b of document.querySelectorAll('#gMode button')) b.setAttribute('aria-pressed', b.dataset.m === mode);
+  $('gModeNote').textContent = MODE_NOTE[mode] || '';
+  $('gYou').hidden = !g.you_guarded;
+  for (const b of document.querySelectorAll('#gMode button')) b.disabled = !!g.you_guarded;
+  $('gBadge').textContent = MODE_LABEL[mode] || mode; $('gBadge').classList.toggle('on', mode !== 'off');
+
+  // devices: connected ones, plus guarded ones that are not connected right now
+  const dv = $('gDevs'); dv.replaceChildren();
+  const rows = gclients.map(c => ({ mac: c.mac, ip: c.ip, host: c.host, you: c.you, here: true }));
+  for (const m of g.guarded) if (!rows.some(r => r.mac === m)) rows.push({ mac: m, here: false });
+  if (!rows.length) dv.append(el('div', 'empty', 'No devices connected'));
+  for (const r of rows) {
+    const on = g.guarded.includes(r.mac);
+    const item = el('div', 'gitem'); const line = el('div', 'row2');
+    const left = el('span');
+    const nm = el('span', 'nm', r.you ? 'This device' : (r.host && r.host !== '*' ? r.host : r.mac));
+    if (on) nm.append(el('span', 'tag', 'GUARDED'));
+    left.append(nm, el('span', 'meta mono', (r.here ? (r.ip || '') + ' · ' : 'not connected · ') + r.mac));
+    const b = gbtn(on ? 'Guarded' : 'Guard', 'wide', () => gpost('/api/guard/client?mac=' + r.mac + '&on=' + (on ? 0 : 1)));
+    b.setAttribute('aria-pressed', on);
+    b.disabled = !!r.you || !!g.you_guarded;
+    if (r.you) b.title = 'Guarding the phone you are using would lock you out';
+    line.append(left, b); item.append(line); dv.append(item);
+  }
+  if (mode === 'approve' && !g.guarded.length) { const w = el('div', 'warn', 'No device is guarded yet. Tap “Guard” on the new device once it has joined.'); dv.append(w); }
+
+  const pend = g.pending || [];
+  $('gPendTitle').textContent = pend.length ? 'WAITING FOR YOUR OK (' + pend.length + ')' : 'WAITING FOR YOUR OK';
+  const pl = $('gPend'); pl.replaceChildren();
+  if (!pend.length) pl.append(el('div', 'empty', mode === 'off' ? 'Switch the guard to Watch or Approve to see what a device asks for.' : 'Nothing waiting. Names appear here when a guarded device asks for them.'));
+  for (const p of pend) {
+    const item = el('div', 'gitem');
+    item.append(el('div', 'nm mono', p.name), el('div', 'meta', p.n + '× · ' + deviceLabel(p.mac, p.ip) + ' · ' + ago(g.now, p.last)));
+    const bs = el('div', 'btns');
+    bs.append(gbtn('Allow session', '', () => nameAct('allow-session', p.name)), gbtn('Allow always', '', () => nameAct('allow-always', p.name)), gbtn('Block', 'fill', () => nameAct('deny-always', p.name)));
+    item.append(bs); pl.append(item);
+  }
+  const list = (id, items, act, empty) => {
+    const box = $(id); box.replaceChildren();
+    if (!items.length) box.append(el('div', 'empty', empty));
+    for (const a of items) {
+      const item = el('div', 'gitem'); const line = el('div', 'row2');
+      const left = el('span'); const nm = el('span', 'nm mono', a.name);
+      left.append(nm, el('span', 'meta', a.scope === 'session' ? 'until the hotspot stops' : 'saved'));
+      line.append(left, gbtn('Remove', 'wide', () => nameAct(act, a.name))); item.append(line); box.append(item);
+    }
+  };
+  list('gAllow', g.allowed || [], 'unallow', 'No names allowed yet');
+  list('gDeny', g.blocked || [], 'undeny', 'No names blocked');
+  const c = g.counts || {};
+  $('gStats').textContent = c.asked != null ? c.asked + ' lookups by guarded devices · ' + (c.guard_blocked || 0) + ' blocked · ' + (c.learned || 0) + ' addresses open' : '';
+}
+
+async function guardPoll() {
+  try {
+    const r = await fetch('/api/guard', { cache: 'no-store' });
+    renderGuard(await r.json());
+  } catch (e) { $('gSum').textContent = 'Kindle not reachable'; }
+}
+function guardTimer() {
+  if (gd.open && !gtimer) { guardPoll(); gtimer = setInterval(guardPoll, 3000); }
+  if (!gd.open && gtimer) { clearInterval(gtimer); gtimer = null; }
+}
+gd.addEventListener('toggle', guardTimer);
+for (const b of document.querySelectorAll('#gMode button')) {
+  b.addEventListener('click', async () => {
+    gheld = b.dataset.m; if (gstate) renderGuard(gstate);
+    await fetch('/api/guard/mode?m=' + b.dataset.m, { method: 'POST' }).catch(() => {});
+    setTimeout(() => { gheld = null; guardPoll(); }, 2500);
+  });
+}
+
 poll(); setInterval(poll, 3000);
+if (new URLSearchParams(location.search).has('guard')) { gd.open = true; guardTimer(); }
 </script>
 </body>
 </html>
